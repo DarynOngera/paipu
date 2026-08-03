@@ -1,0 +1,182 @@
+// Package registry describes the security tools the pipeline can orchestrate
+// and probes the local machine for their availability.
+package registry
+
+import (
+	"context"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// State describes whether a tool is usable on this host.
+type State string
+
+const (
+	Available State = "available"
+	Missing   State = "missing"
+	Disabled  State = "disabled"
+)
+
+// Tool describes a single security binary the pipeline may execute.
+type Tool struct {
+	Name           string
+	Binary         string
+	Category       string
+	Purpose        string
+	Profiles       []string
+	Risk           string // low, medium, high
+	Active         bool   // requires an explicit --active flag
+	Intrusive      bool   // requires --enable-intrusive (exploitation/credential tools)
+	Timeout        time.Duration
+	VersionArgs    []string
+	StrictIdentity bool // treat a failing version probe as "installed but not the expected tool"
+	state          State
+	version        string
+	note           string
+}
+
+// Status returns the availability probe result for the tool.
+func (t *Tool) Status() State { return t.state }
+
+// Note returns an explanation attached by probing (e.g. identity mismatch).
+func (t *Tool) Note() string { return t.note }
+
+// Version returns the probed tool version, if obtainable.
+func (t *Tool) Version() string { return t.version }
+
+// Present reports whether the binary was found on the local machine.
+func (t *Tool) Present() bool { return t.state == Available }
+
+// MarkAvailable sets the tool's state to available with the given version.
+// The real Probe() populates this at startup; tests and planners use this to
+// model availability without touching real binaries.
+func (t *Tool) MarkAvailable(version string) {
+	t.state = Available
+	t.version = version
+}
+
+// MarkMissing forces the tool's state to missing (for tests that model a
+// registry where a binary is absent).
+func (t *Tool) MarkMissing() {
+	t.state = Missing
+	t.version = ""
+}
+
+// InProfile reports whether the tool participates in the named profile.
+func (t *Tool) InProfile(p string) bool {
+	for _, x := range t.Profiles {
+		if x == p {
+			return true
+		}
+	}
+	return false
+}
+
+// Registry holds the known tool descriptors.
+type Registry struct {
+	tools map[string]*Tool
+}
+
+// New returns an empty registry.
+func New() *Registry {
+	return &Registry{tools: make(map[string]*Tool)}
+}
+
+// Register adds a tool to the registry.
+func (r *Registry) Register(t *Tool) {
+	if t != nil {
+		r.tools[t.Name] = t
+	}
+}
+
+// Get returns a tool by name, or nil.
+func (r *Registry) Get(name string) *Tool { return r.tools[name] }
+
+// Tools returns all registered tools sorted by name.
+func (r *Registry) Tools() []*Tool {
+	out := make([]*Tool, 0, len(r.tools))
+	for _, t := range r.tools {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ForProfile returns the tools participating in a profile, sorted by name.
+func (r *Registry) ForProfile(p string) []*Tool {
+	out := []*Tool{}
+	for _, t := range r.Tools() {
+		if t.InProfile(p) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Probe checks each registered tool binary via LookPath and attempts a
+// best-effort version probe. It never executes user-supplied input.
+func (r *Registry) Probe(ctx context.Context) {
+	for _, t := range r.tools {
+		path, err := exec.LookPath(t.Binary)
+		if err != nil {
+			t.state = Missing
+			continue
+		}
+		t.state = Available
+		version, ok := probeVersion(ctx, path, t.VersionArgs)
+		t.version = version
+		if t.StrictIdentity && !ok {
+			t.state = Disabled
+			t.note = "binary present but version probe failed (possibly a different tool with the same name)"
+		}
+	}
+}
+
+// probeVersion runs `<binary> <args>` with a short timeout and returns the
+// first output line and whether the probe succeeded cleanly. Combined output
+// is captured because several tools (nuclei, nikto, masscan) print their
+// version to stderr. The version banner is returned even when the probe exits
+// non-zero (e.g. `hydra -h` exits 255 while still printing its version), but
+// the clean-exit flag drives StrictIdentity.
+func probeVersion(ctx context.Context, path string, args []string) (string, bool) {
+	if len(args) == 0 {
+		return "", false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(pctx, path, args...).CombinedOutput()
+	if len(out) == 0 {
+		return "", false
+	}
+	return firstLine(stripANSI(string(out))), err == nil
+}
+
+// ansiPattern matches ANSI escape sequences (colors, cursor moves) emitted by
+// tools like nuclei during version probes.
+var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+func stripANSI(s string) string { return ansiPattern.ReplaceAllString(s, "") }
+
+// firstLine returns the first non-empty line, trimming whitespace.
+func firstLine(s string) string {
+	cur := ""
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' || s[i] == '\r' {
+			cur = trimSpace(cur)
+			if cur != "" {
+				return cur
+			}
+			cur = ""
+			continue
+		}
+		cur += string(s[i])
+	}
+	return trimSpace(cur)
+}
+
+func trimSpace(s string) string {
+	return strings.TrimSpace(s)
+}
