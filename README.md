@@ -10,12 +10,13 @@ A local security assessment pipeline in Go. It orchestrates the security tools y
 - **Evidence-based findings** — every finding links to the tool, command, and raw output.
 - **Deduplication** across tools (nuclei + nikto reporting the same issue merge).
 - **Bounded concurrency** with a semaphore (default 4), context timeouts, and process-group cleanup.
-- **Safe by default** — argv arrays only (no shell), no implicit sudo, strict target validation. Intrusive/exploitation tools are gated behind `--enable-intrusive` (deep profile only).
+- **Safe by default** — argv arrays only (no shell), no implicit sudo, strict target validation. Exploitation/credential tools are gated behind an explicit two-flag authorization step (see [Intrusive mode](#intrusive-mode)).
 
 ## Requirements
 
 - Go 1.24+
-- The security tools you want to use, installed on your `PATH`
+- The recon/scan tools you want to use, installed on your `PATH` (nmap, httpx, nuclei, etc.)
+- **Optional, and heavier:** `whatweb`, `sqlmap`, `hydra`, `medusa`, `msfconsole` — only needed if you plan to run [intrusive mode](#intrusive-mode). These are a separate install from the recon toolchain; a default nmap/nuclei/httpx setup will not have them.
 
 ## Build
 
@@ -53,43 +54,42 @@ security-pipeline example.com --profile standard --active --html --json
 security-pipeline example.com --profile deep --timeout 30m
 
 # Intrusive assessment of a VM you own (exploitation/credential tools)
-security-pipeline 192.168.1.20 --profile deep --enable-intrusive
+security-pipeline 192.168.1.20 --profile deep --enable-intrusive --i-am-authorized
 
 # Intrusive with your own credential wordlists (users.txt,passwords.txt)
-security-pipeline 192.168.1.20 --profile deep --enable-intrusive --wordlists users.txt,passwords.txt
+security-pipeline 192.168.1.20 --profile deep --enable-intrusive --i-am-authorized --wordlists users.txt,passwords.txt
 ```
 
 ### Profiles
 
-| Profile   | What runs (subject to availability)                         |
-|-----------|-------------------------------------------------------------|
-| `quick`   | nmap, httpx, nuclei                                          |
-| `standard`| + rustscan, subfinder, katana, gobuster*, feroxbuster*, nikto |
-| `deep`    | + masscan, amass, ffuf, arjun, paramspider, trivy, checkov, terrascan |
+| Profile    | What runs (subject to availability)                                       |
+|------------|------------------------------------------------------------------------------|
+| `quick`    | nmap, httpx, nuclei                                                          |
+| `standard` | + rustscan, subfinder, katana, gobuster*, feroxbuster*, nikto                |
+| `deep`     | + masscan, amass, ffuf, arjun, paramspider, trivy, checkov, terrascan, whatweb†, sqlmap†, hydra†, medusa†, msfconsole† |
 
 \* Active tools (`gobuster`, `feroxbuster`, `ffuf`, `arjun`, `paramspider`) require `--active`.
-
-Intrusive tools (`whatweb`, `sqlmap`, `hydra`, `medusa`, `msfconsole`) run only with `--profile deep` **and** `--enable-intrusive`. They are listed as `(intrusive)` in `--list-tools` and `--dry-run`.
+† Intrusive tools — require `--profile deep` **and** both `--enable-intrusive` and `--i-am-authorized`. See [Intrusive mode](#intrusive-mode).
 
 Subdomain tools (subfinder, amass) only run for hostname/URL targets. Web/vuln stages only run when HTTP services are actually discovered.
 
 ### Options
 
 | Flag                  | Description                                                            |
-|-----------------------|------------------------------------------------------------------------|
+|------------------------|--------------------------------------------------------------------------|
 | `--output <dir>`      | Output base directory (default `assessments`)                           |
-| `--profile <name>`    | `quick`, `standard` (default), or `deep`                               |
+| `--profile <name>`    | `quick`, `standard` (default), or `deep`                                |
 | `--timeout <dur>`     | Global timeout, e.g. `30m`                                              |
 | `--no-web`            | Skip HTTP probing and web stages                                        |
 | `--no-vuln`           | Skip vulnerability scanning                                             |
 | `--active`            | Enable active but controlled tools (content discovery, param discovery) |
-| `--enable-intrusive`  | Enable exploitation/credential tools (deep profile only; authorized targets only) |
-| `--wordlists`         | Credential wordlists as `users.txt,passwords.txt` (default: small auto-discovered lists) |
-| `--json` / `--html`   | Also emit `reports/report.json` / `reports/report.html`                |
+| `--enable-intrusive`  | Enable exploitation/credential tools (deep profile only; must be paired with `--i-am-authorized`) |
+| `--i-am-authorized`   | Required alongside `--enable-intrusive`; asserts you have explicit authorization to test the target |
+| `--wordlists`         | Credential wordlists as `users.txt,passwords.txt` (default: small built-in lists, see [below](#intrusive-mode)) |
+| `--json` / `--html`   | Also emit `reports/report.json` / `reports/report.html`                 |
 | `--dry-run`           | Print the execution plan, run nothing                                   |
 | `--list-tools`        | List registered tools with availability and versions                    |
-| `--verbose`           | Debug logging                                                          |
-| `--enable-intrusive`  | Reserved safe no-op; no exploitation tools are implemented              |
+| `--verbose`           | Debug logging                                                           |
 
 ## Output
 
@@ -109,22 +109,36 @@ assessments/<timestamp>_<target>/
 ## How it works
 
 ```
-target → plan (profile + DAG) → network tier ──► http-probe ──► content tier ──► vuln tier ──► intrusive tier (deep + --enable-intrusive)
+target → plan (profile + DAG) → network tier ──► http-probe ──► content tier ──► vuln tier ──► intrusive tier (deep + authorization)
                                   │
                                   └──► inventory / web targets / subdomains
                                                      │
                                               findings → dedup → reports
 ```
 
-Each stage runs its tools with bounded concurrency. A tool is classified as `success`, `failed`, `timedout`, `unavailable`, or `skipped`, and its classification (plus raw output) is recorded for every run. The intrusive tier adds whatweb/sqlmap fingerprinting and exploitation against live web targets, and hydra/medusa/msfconsole credential attacks against discovered ssh/postgres/http-basic services. In intrusive mode the scan itself is escalated too: nmap gets `-p- -sC -O`, nuclei gets the `-tags intrusive` templates, and rustscan scans every port at once.
+Each stage runs its tools with bounded concurrency. A tool is classified as `success`, `failed`, `timedout`, `unavailable`, or `skipped`, and its classification (plus raw output) is recorded for every run.
+
+## Intrusive mode
+
+The intrusive tier is a materially different (and materially riskier) capability than the rest of the pipeline: it fingerprints and actively exploits live services rather than passively scanning them.
+
+- **whatweb / sqlmap** — technology fingerprinting and SQL injection *exploitation* (not just detection) against discovered web targets.
+- **hydra / medusa** — credential brute-force against discovered SSH, PostgreSQL, and HTTP-basic services.
+- **msfconsole** — targets SSH services only; may take a while on first run due to local database initialization.
+- **Scan escalation is not limited to these tools.** With intrusive mode on, the earlier scan stages are also escalated: `nmap` runs with `-p- -sC -O`, `nuclei` adds `-tags intrusive` templates, and `rustscan` scans every port at once. This is a full-aggressiveness run, not just an extra credential-attack stage bolted on at the end.
+
+**Authorization gate.** Because of the above, intrusive mode requires two explicit flags together: `--enable-intrusive` **and** `--i-am-authorized`. Passing only one is treated as a configuration error and the run refuses to start intrusive tools, printing which flag is missing. There is no way to trigger credential attacks or exploitation by accident from a `deep` run alone.
+
+Use intrusive mode only against systems you own or are explicitly authorized to test. Every report generated from an intrusive run carries a visible warning banner recording that exploitation/credential tools executed.
+
+**Wordlists.** Credential tools default to small built-in lists (a handful of common usernames/passwords) and stop on the first success per service. Larger lists such as `rockyou.txt` are used only when explicitly passed via `--wordlists users.txt,passwords.txt`. If no default lists can be located on the system, the credential tools report `skipped` rather than silently failing.
 
 ## Safety boundaries
 
 - Commands are passed as argument arrays — never through a shell.
 - `sudo` is never invoked implicitly.
-- **`--enable-intrusive` opts into exploitation.** It executes credential attacks (hydra, medusa, msfconsole) and SQL injection exploitation (sqlmap) against the target, and is restricted to the deep profile. Use it **only against systems you own or are explicitly authorized to test**; the report carries a warning when it ran.
-- Intrusive tools never run unless the flag is passed; a plain `deep` run and `--list-tools`/`--dry-run` make this visible.
-- Credential tools default to small wordlists and stop on the first success; large lists like `rockyou.txt` are used only when passed via `--wordlists`.
+- Intrusive tools and scan escalation (full-port/aggressive scanning, exploitation, credential attacks) never run unless **both** `--enable-intrusive` and `--i-am-authorized` are passed. A plain `deep` run, `--list-tools`, and `--dry-run` never touch these tools and make the gating visible.
+- Credential tools default to small wordlists and stop on the first success; large lists are opt-in only.
 
 ## Testing
 
@@ -140,5 +154,5 @@ Tests are hermetic: adapters and the executor run against a fake command runner,
 - Some tools need privileges (e.g. masscan requires root/CAP_NET_RAW) and will report `failed` otherwise.
 - If `httpx` on your system is the Python HTTP client rather than ProjectDiscovery's binary, the pipeline falls back to a Python-based prober.
 - Deep IaC/container tools (trivy, checkov, terrascan) are registered but have no adapters yet; they report `skipped`.
-- Intrusive credential tools need wordlists; they report `skipped` when none can be found. `msfconsole` targets SSH services only and may take a while on first run (local database initialization).
+- Intrusive credential tools need wordlists; they report `skipped` when none can be found.
 - hydra/medusa HTTP credential checks use the `http-get` module, which treats *any* non-challenging HTTP response as a login success. Against an HTTP service that does not require authentication (no `401` challenge), the first password tried will be reported as a "valid credential" even though no credentials exist. Review HTTP credential findings against the raw evidence: if several different passwords all "succeed" on the same service, the service is unauthenticated rather than compromised. SSH/Postgres findings are not affected.
