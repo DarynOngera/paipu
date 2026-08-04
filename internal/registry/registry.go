@@ -138,9 +138,11 @@ func (r *Registry) Probe(ctx context.Context) {
 // probeVersion runs `<binary> <args>` with a short timeout and returns the
 // first output line and whether the probe succeeded cleanly. Combined output
 // is captured because several tools (nuclei, nikto, masscan) print their
-// version to stderr. The version banner is returned even when the probe exits
-// non-zero (e.g. `hydra -h` exits 255 while still printing its version), but
-// the clean-exit flag drives StrictIdentity.
+// version to stderr. A version banner is still accepted when the probe exits
+// non-zero if it looks like a version banner (e.g. `hydra -h` exits 255 while
+// printing "Hydra v9.5 ..."); output that clearly is not a version banner
+// (e.g. a crash like "ERROR: Required module not found: XML::Writer") is
+// treated as a failed probe. The clean-exit flag drives StrictIdentity.
 func probeVersion(ctx context.Context, path string, args []string) (string, bool) {
 	if len(args) == 0 {
 		return "", false
@@ -151,7 +153,21 @@ func probeVersion(ctx context.Context, path string, args []string) (string, bool
 	if len(out) == 0 {
 		return "", false
 	}
-	return firstLine(stripANSI(string(out))), err == nil
+	line := firstLine(stripANSI(string(out)))
+	if err != nil && !isVersionBanner(line) {
+		return "", false
+	}
+	return line, err == nil
+}
+
+// versionBannerPattern matches a version-like token such as "v9.5", "0.5.5"
+// or "3.6" in a probe banner.
+var versionBannerPattern = regexp.MustCompile(`(?i)\bv?\d+\.\d+`)
+
+// isVersionBanner reports whether a probe output line plausibly carries a
+// version rather than an error or usage message.
+func isVersionBanner(s string) bool {
+	return versionBannerPattern.MatchString(s) || strings.Contains(strings.ToLower(s), "version")
 }
 
 // ansiPattern matches ANSI escape sequences (colors, cursor moves) emitted by

@@ -140,6 +140,59 @@ Use intrusive mode only against systems you own or are explicitly authorized to 
 - Intrusive tools and scan escalation (full-port/aggressive scanning, exploitation, credential attacks) never run unless **both** `--enable-intrusive` and `--i-am-authorized` are passed. A plain `deep` run, `--list-tools`, and `--dry-run` never touch these tools and make the gating visible.
 - Credential tools default to small wordlists and stop on the first success; large lists are opt-in only.
 
+## Adding a tool
+
+The catalog is the extension point: adding a tool is **one adapter file plus one line in the catalog**. The registry (availability + versions), plan, executor, and reports all pick it up automatically — no switches, no special cases.
+
+1. **Create `internal/adapter/myapp.go`** with a `MyappAdapter` that implements `tool.ToolRunner`:
+
+   ```go
+   type MyappAdapter struct{}
+
+   func (a *MyappAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+       res := r.Run(ctx, runner.Options{Timeout: 10 * time.Minute}, "myapp", "-u", req.URL)
+       if res.NotFound {
+           return res, tool.SideEffects{}, ErrToolUnavailable
+       }
+       return res, tool.SideEffects{WebTargets: parseMyapp(res.Stdout)}, nil
+   }
+   ```
+
+   - **Never use a shell.** Pass argv arrays to `r.Run` (which applies timeouts and kills the whole process group on cancellation). Redact secrets via `runner.Redact`.
+   - `runner.Result` is the raw evidence (`Command`, `Stdout`, `Stderr`, `ExitCode`, `TimedOut`, `NotFound`).
+   - `tool.SideEffects` is what the executor merges back: `Services`, `Subdomains`, `WebTargets`, `WebTech`, `Findings`.
+   - Return `ErrToolUnavailable` (or leave `res.NotFound`) when the binary is missing.
+
+2. **Define `MyappDefinition() tool.Definition`.** The `Spec` drives availability probing and version capture in `--list-tools`; stage, ordering, fan-out, and every gate live in the definition:
+
+   ```go
+   func MyappDefinition() tool.Definition {
+       return tool.Definition{
+           Name:        "myapp",
+           Description: "one-line description",
+           Spec: &registry.Tool{Name: "myapp", Binary: "myapp", Category: "http",
+               Purpose: "...", Profiles: []string{registry.ProfileDeep},
+               Risk: "low", Timeout: 10 * time.Minute, VersionArgs: []string{"--version"}},
+           Stage: tool.StageContent, Order: 3, Fanout: tool.FanoutPerURL,
+           NeedsWeb: true, DependsOn: []string{"httpx"},
+           Run: &MyappAdapter{},
+       }
+   }
+   ```
+
+3. **Register it** in `adapter.Definitions()` (`internal/adapter/catalog.go`).
+
+Key fields:
+
+- **`Stage`** — which tier the step runs in: `tool.StageNetwork`, `StageProbe`, `StageCrawl`, `StageContent`, `StageParam`, `StageVuln`, `StageIaC`, `StageIntrusive`, `StageInventory`. `Order` sequences steps within the stage.
+- **`Fanout`** — how one step expands into executions: `FanoutSingle` (once per target), `FanoutURLsBatch` (once over all live web URLs), `FanoutPerURL` (once per live web URL, `req.URL`), `FanoutPerService` (once per eligible credential service, `req.Service`/`req.Host`/`req.Wordlists`).
+- **Gates** — `NeedsHTTP`/`NeedsWeb` (web tiers), `NeedsService` (credential service discovered at runtime), `NeedsWordlist`/`NeedsWordlists` (content/credential wordlists), `DomainOnly` (hostname targets, e.g. subdomain enumeration), `Active` (requires `--active`), `Intrusive` (requires the authorization flags), `LocalOnly` (container/IaC scans on local hosts, deep profile).
+- **`Services`** + `tool.ServiceClassifiers` — eligible credential-service kinds (`"ssh"`, `"http"`, `"postgres"`) for `FanoutPerService` tools.
+- **`RunAlways`** — bypasses the availability gate so the runner itself decides (used by the composite httpx adapter, which probes with ProjectDiscovery httpx and falls back to the Python client).
+- **`BuildInventory`** — optional; turns a tool's stdout into the base inventory (nmap seeds the `inventory.json` this way).
+
+**Not implemented yet?** Add the definition with a `nil` `Run` to `internal/adapter/stubs.go` instead. It still shows up in `--list-tools`/`--dry-run` and the executor records an honest `skipped: not implemented` row. Write the adapter later and move the definition into its own file.
+
 ## Testing
 
 ```sh

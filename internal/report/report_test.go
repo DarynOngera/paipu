@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/executor"
 	"securitypipeline/internal/finding"
 	"securitypipeline/internal/registry"
@@ -62,8 +63,11 @@ func TestSummarizeAttachesRawRef(t *testing.T) {
 
 func TestManifestTools(t *testing.T) {
 	reg := registry.New()
-	for _, tt := range registry.DefaultTools() {
-		cp := *tt
+	for _, d := range adapter.Definitions() {
+		if d.Spec == nil {
+			continue
+		}
+		cp := *d.Spec
 		cp.MarkAvailable("1.0")
 		reg.Register(&cp)
 	}
@@ -72,8 +76,8 @@ func TestManifestTools(t *testing.T) {
 	if m.Tool != "security-pipeline" || m.Target != "127.0.0.1" || m.Profile != registry.ProfileStandard {
 		t.Fatalf("bad manifest header: %+v", m)
 	}
-	if len(m.Tools) != len(registry.DefaultTools()) {
-		t.Fatalf("expected %d tools, got %d", len(registry.DefaultTools()), len(m.Tools))
+	if len(m.Tools) != len(adapter.Definitions()) {
+		t.Fatalf("expected %d tools, got %d", len(adapter.Definitions()), len(m.Tools))
 	}
 	for _, ti := range m.Tools {
 		if ti.Name == "katana" && ti.State != string(registry.Missing) {

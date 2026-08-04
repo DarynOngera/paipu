@@ -13,6 +13,12 @@ import (
 	"time"
 )
 
+// Command executes argv arrays. Run is the production implementation; tests
+// may substitute a fake to keep pipeline tests hermetic.
+type Command interface {
+	Run(ctx context.Context, opts Options, argv ...string) Result
+}
+
 // Result captures everything about a single tool execution.
 type Result struct {
 	Command  []string

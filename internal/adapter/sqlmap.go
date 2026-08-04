@@ -10,6 +10,7 @@ import (
 	"securitypipeline/internal/finding"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // SQLMapAdapter detects SQL injection with sqlmap and, when a stack-based
@@ -18,19 +19,11 @@ import (
 // targets the operator owns or is explicitly authorized to test.
 type SQLMapAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *SQLMapAdapter) Name() string { return "sqlmap" }
-
-// Available reports whether the binary is present.
-func (a *SQLMapAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("sqlmap")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the detection command. --batch answers prompts automatically,
-// --flush-session ignores cached results for determinism, and --os-cmd=id
-// demonstrates OS command execution when a stack-based injection exists.
-func (a *SQLMapAdapter) Args(url string) []string {
+// sqlmapArgs builds the detection command. --batch answers prompts
+// automatically, --flush-session ignores cached results for determinism, and
+// --os-cmd=id demonstrates OS command execution when a stack-based injection
+// exists.
+func sqlmapArgs(url string) []string {
 	return []string{"-u", url, "--batch", "--level", "1", "--risk", "1",
 		"--flush-session", "--os-cmd=id"}
 }
@@ -38,17 +31,33 @@ func (a *SQLMapAdapter) Args(url string) []string {
 // Run scans a single URL and returns normalized findings. A confirmed
 // injection point yields an sqli finding; a successful `id` execution yields
 // an OS command execution finding.
-func (a *SQLMapAdapter) Run(ctx context.Context, r Runner, url string) (runner.Result, []finding.Finding, error) {
-	args := append([]string{"sqlmap"}, a.Args(url)...)
+func (a *SQLMapAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if req.URL == "" {
+		return runner.Result{}, tool.SideEffects{}, nil
+	}
+	args := append([]string{"sqlmap"}, sqlmapArgs(req.URL)...)
 	res := r.Run(ctx, runner.Options{Timeout: 30 * time.Minute}, args...)
-	findings := parseSqlmap(res.Stdout, url)
+	sfx := tool.SideEffects{Findings: parseSqlmap(res.Stdout, req.URL)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// SQLMapDefinition describes the sqlmap tool.
+func SQLMapDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "sqlmap",
+		Description: "SQL injection detection and exploitation",
+		Spec: &registry.Tool{Name: "sqlmap", Binary: "sqlmap", Category: "intrusive",
+			Purpose: "SQL injection detection and exploitation", Profiles: []string{registry.ProfileDeep},
+			Risk: "high", Intrusive: true, Timeout: 30 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageIntrusive, Order: 1, Fanout: tool.FanoutPerURL, NeedsWeb: true,
+		Intrusive: true, DependsOn: []string{"httpx"}, Run: &SQLMapAdapter{},
+	}
 }
 
 // parseSqlmap extracts injection points and OS command execution evidence

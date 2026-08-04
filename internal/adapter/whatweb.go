@@ -9,6 +9,7 @@ import (
 
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // WhatWebAdapter fingerprints web technologies with whatweb. It is an
@@ -16,40 +17,44 @@ import (
 // web stage; it performs passive detection and makes no exploit attempts.
 type WhatWebAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *WhatWebAdapter) Name() string { return "whatweb" }
-
-// Available reports whether the binary is present.
-func (a *WhatWebAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("whatweb")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the scan command. -a 1 selects a low aggression level and
-// --no-errors suppresses connection errors.
-func (a *WhatWebAdapter) Args(urls []string) []string {
+// whatwebArgs builds the scan command. -a 1 selects a low aggression level
+// and --no-errors suppresses connection errors.
+func whatwebArgs(urls []string) []string {
 	return append([]string{"--no-errors", "-a", "1"}, urls...)
 }
 
 // Run fingerprints each URL and returns a per-URL list of technologies.
-func (a *WhatWebAdapter) Run(ctx context.Context, r Runner, urls []string) (runner.Result, map[string][]string, error) {
-	if len(urls) == 0 {
-		return runner.Result{}, nil, nil
+func (a *WhatWebAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if len(req.URLs) == 0 {
+		return runner.Result{}, tool.SideEffects{}, nil
 	}
-	args := append([]string{"whatweb"}, a.Args(urls)...)
+	args := append([]string{"whatweb"}, whatwebArgs(req.URLs)...)
 	res := r.Run(ctx, runner.Options{Timeout: 10 * time.Minute}, args...)
-	tech := parseWhatweb(res.Stdout)
+	sfx := tool.SideEffects{WebTech: parseWhatweb(res.Stdout)}
 	if res.NotFound {
-		return res, tech, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, tech, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, tech, nil
+	return res, sfx, nil
 }
 
-// whatwebOutputPrefixes are tokens from whatweb plugin lines that are not
-// technologies and should be filtered out of the fingerprint.
+// WhatWebDefinition describes the whatweb tool.
+func WhatWebDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "whatweb",
+		Description: "web technology fingerprinting",
+		Spec: &registry.Tool{Name: "whatweb", Binary: "whatweb", Category: "http",
+			Purpose: "web technology fingerprinting", Profiles: []string{registry.ProfileDeep},
+			Risk: "low", Intrusive: true, Timeout: 10 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageIntrusive, Order: 0, Fanout: tool.FanoutURLsBatch, NeedsWeb: true,
+		Intrusive: true, DependsOn: []string{"httpx"}, Run: &WhatWebAdapter{},
+	}
+}
+
+// whatwebNoise are tokens from whatweb plugin lines that are not technologies
+// and should be filtered out of the fingerprint.
 var whatwebNoise = map[string]bool{
 	"Country": true, "IP": true, "PowerBy": true,
 	"RedirectLocation": true, "x-pinterest-pinit": true, "X-Powered-By": true,

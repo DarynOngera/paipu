@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
@@ -60,13 +61,14 @@ func TestPlanGatingIntrusive(t *testing.T) {
 	reg := newTestReg()
 	tg := parseTgt(t, "127.0.0.1")
 
-	// No intrusive tools unless deep AND --enable-intrusive.
+	// No intrusive tools unless deep AND --enable-intrusive AND --i-am-authorized.
 	for _, opts := range []plan.Options{
 		{Profile: registry.ProfileDeep},
 		{Profile: registry.ProfileDeep, Active: true},
 		{Profile: registry.ProfileStandard, Intrusive: true},
+		{Profile: registry.ProfileDeep, Intrusive: true},
 	} {
-		pl := plan.Build(reg, opts, tg)
+		pl := plan.Build(reg, adapter.Definitions(), opts, tg)
 		for _, s := range pl.Steps {
 			if s.Intrusive {
 				t.Fatalf("intrusive tool %s in plan for opts %+v", s.Tool, opts)
@@ -74,7 +76,7 @@ func TestPlanGatingIntrusive(t *testing.T) {
 		}
 	}
 
-	pl := plan.Build(reg, plan.Options{Profile: registry.ProfileDeep, Intrusive: true}, tg)
+	pl := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileDeep, Intrusive: true, Authorized: true}, tg)
 	want := map[string]bool{"whatweb": true, "sqlmap": true, "hydra": true, "medusa": true, "msfconsole": true}
 	got := map[string]bool{}
 	for _, s := range pl.Steps {
@@ -114,7 +116,7 @@ func TestIntrusiveEscalatesNmapNucleiRustscan(t *testing.T) {
 		},
 	}
 	e, _ := newExecutor(t, fr)
-	e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true})
+	e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true, Authorized: true})
 
 	if !hasArg(nmapArgv, "-p-") || !hasArg(nmapArgv, "-sC") {
 		t.Fatalf("nmap not escalated: %v", nmapArgv)
@@ -142,9 +144,10 @@ func TestIntrusiveCredentialFinding(t *testing.T) {
 	}
 	e, _ := newExecutor(t, fr)
 	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{
-		Profile:   registry.ProfileDeep,
-		Intrusive: true,
-		Wordlists: plan.Wordlists{Users: "/tmp/users.txt", Passwords: "/tmp/pass.txt"},
+		Profile:    registry.ProfileDeep,
+		Intrusive:  true,
+		Authorized: true,
+		Wordlists:  plan.Wordlists{Users: "/tmp/users.txt", Passwords: "/tmp/pass.txt"},
 	})
 
 	if got := run.findResult("hydra"); got == nil || got.Status != StatusSuccess {
@@ -168,7 +171,7 @@ func TestIntrusiveCredentialFinding(t *testing.T) {
 func TestIntrusiveSqlmapAndWhatweb(t *testing.T) {
 	fr := intrusiveRunner()
 	e, _ := newExecutor(t, fr)
-	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true})
+	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true, Authorized: true})
 
 	sqli := false
 	for _, f := range run.Findings {
@@ -197,7 +200,7 @@ func TestIntrusiveToolsSkippedWithoutPrereqs(t *testing.T) {
 		},
 	}
 	e, _ := newExecutor(t, fr)
-	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true})
+	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileDeep, Intrusive: true, Authorized: true})
 	for _, name := range []string{"whatweb", "sqlmap", "hydra", "medusa", "msfconsole"} {
 		got := run.findResult(name)
 		if got == nil {

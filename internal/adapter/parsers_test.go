@@ -1,6 +1,11 @@
 package adapter
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"securitypipeline/internal/runner"
+)
 
 func TestParseHttpxJSON(t *testing.T) {
 	out := `{"url":"http://127.0.0.1:9090/","scheme":"http","host":"127.0.0.1","port":"9090","status_code":200,"title":"Home","tech":["Go"]}
@@ -77,6 +82,39 @@ Content-Type: text/html`
 	if parseStatusLine("no http here") != 0 {
 		t.Fatal("expected 0 for no status line")
 	}
+}
+
+func TestProbeOneNonZeroExit(t *testing.T) {
+	// The Python HTTPX client exits 1 for non-2xx responses but still emits a
+	// parseable status line; probeOne must not discard those probes.
+	fr := &staticRunner{exit: 1, stdout: `HTTP/1.1 404 NOT FOUND
+Server: Werkzeug/3.1.8 Python/3.11.15
+
+<!doctype html><title>404 Not Found</title>`}
+	code, title := probeOne(context.Background(), fr, "http://127.0.0.1:5000/")
+	if code != 404 {
+		t.Fatalf("code = %d, want 404", code)
+	}
+	if title != "404 Not Found" {
+		t.Fatalf("title = %q, want %q", title, "404 Not Found")
+	}
+}
+
+func TestProbeOneNoStatusLine(t *testing.T) {
+	fr := &staticRunner{exit: 0, stdout: "connection refused"}
+	if code, _ := probeOne(context.Background(), fr, "http://127.0.0.1:1/"); code != 0 {
+		t.Fatalf("code = %d, want 0", code)
+	}
+}
+
+// staticRunner returns a fixed result so probeOne can be tested hermetically.
+type staticRunner struct {
+	exit   int
+	stdout string
+}
+
+func (s *staticRunner) Run(ctx context.Context, opts runner.Options, argv ...string) runner.Result {
+	return runner.Result{Command: argv, ExitCode: s.exit, Stdout: s.stdout}
 }
 
 func TestSplitEndpoint(t *testing.T) {

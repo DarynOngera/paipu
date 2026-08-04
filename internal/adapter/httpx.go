@@ -10,22 +10,16 @@ import (
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
+	"securitypipeline/internal/tool"
 )
 
-// HttpxAdapter probes web endpoints with httpx and yields live WebTargets.
+// HttpxAdapter probes web endpoints with httpx and yields live WebTargets. It
+// prefers the ProjectDiscovery binary and falls back to the Python HTTPX
+// client when the former is missing.
 type HttpxAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *HttpxAdapter) Name() string { return "httpx" }
-
-// Available reports whether the binary is present.
-func (a *HttpxAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("httpx")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the probe command. JSON line output is emitted on stdout.
-func (a *HttpxAdapter) Args(endpoints []string) []string {
+// httpxArgs builds the probe command. JSON line output is emitted on stdout.
+func httpxArgs(endpoints []string) []string {
 	args := []string{"-silent", "-json", "-status-code", "-title", "-tech-detect"}
 	return append(args, endpoints...)
 }
@@ -41,20 +35,38 @@ type httpxLine struct {
 }
 
 // Run probes the given endpoints and returns the live targets.
-func (a *HttpxAdapter) Run(ctx context.Context, r Runner, endpoints []string) (runner.Result, []service.WebTarget, error) {
-	if len(endpoints) == 0 {
-		return runner.Result{}, nil, nil
+func (a *HttpxAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if len(req.URLs) == 0 {
+		return runner.Result{}, tool.SideEffects{}, nil
 	}
-	args := append([]string{"httpx"}, a.Args(endpoints)...)
+	if isPythonHttpx() {
+		return (&HttpxPythonAdapter{}).Run(ctx, r, req)
+	}
+	args := append([]string{"httpx"}, httpxArgs(req.URLs)...)
 	res := r.Run(ctx, runner.Options{Timeout: 10 * time.Minute}, args...)
-	targets := parseHttpxJSON(res.Stdout)
+	sfx := tool.SideEffects{WebTargets: parseHttpxJSON(res.Stdout)}
 	if res.NotFound {
-		return res, targets, ErrToolUnavailable
+		return (&HttpxPythonAdapter{}).Run(ctx, r, req)
 	}
 	if res.TimedOut {
-		return res, targets, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, targets, nil
+	return res, sfx, nil
+}
+
+// HttpxDefinition describes the httpx tool. RunAlways lets the composite
+// runner decide between the ProjectDiscovery binary and the Python client, so
+// the executor does not gate it on the registry probe.
+func HttpxDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "httpx",
+		Description: "HTTP probing",
+		Spec: &registry.Tool{Name: "httpx", Binary: "httpx", Category: "http",
+			Purpose: "HTTP service probing", Profiles: []string{registry.ProfileQuick, registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 10 * time.Minute, VersionArgs: []string{"-version"}, StrictIdentity: true},
+		Stage: tool.StageProbe, Order: 0, Fanout: tool.FanoutURLsBatch, NeedsHTTP: true,
+		DependsOn: []string{"nmap"}, RunAlways: true, Run: &HttpxAdapter{},
+	}
 }
 
 func parseHttpxJSON(out string) []service.WebTarget {

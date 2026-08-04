@@ -10,37 +10,45 @@ import (
 	"securitypipeline/internal/finding"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // NiktoAdapter runs web-server vulnerability scanning with nikto.
 type NiktoAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *NiktoAdapter) Name() string { return "nikto" }
-
-// Available reports whether the binary is present.
-func (a *NiktoAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("nikto")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the scan command; JSON output is requested when supported.
-func (a *NiktoAdapter) Args(host string) []string {
-	return []string{"-h", host, "-Format", "json"}
+// niktoArgs builds the scan command; JSON output is requested when supported.
+func niktoArgs(url string) []string {
+	return []string{"-h", url, "-Format", "json"}
 }
 
 // Run scans a single host and returns normalized findings.
-func (a *NiktoAdapter) Run(ctx context.Context, r Runner, host string) (runner.Result, []finding.Finding, error) {
-	args := append([]string{"nikto"}, a.Args(host)...)
+func (a *NiktoAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if req.URL == "" {
+		return runner.Result{}, tool.SideEffects{}, nil
+	}
+	args := append([]string{"nikto"}, niktoArgs(req.URL)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	findings := parseNikto(res.Stdout, host)
+	sfx := tool.SideEffects{Findings: parseNikto(res.Stdout, req.URL)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// NiktoDefinition describes the nikto tool.
+func NiktoDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "nikto",
+		Description: "web server vulnerability scanning",
+		Spec: &registry.Tool{Name: "nikto", Binary: "nikto", Category: "vuln",
+			Purpose: "web server vulnerability scanning", Profiles: []string{registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 20 * time.Minute, VersionArgs: []string{"-Version"}},
+		Stage: tool.StageVuln, Order: 1, Fanout: tool.FanoutPerURL, NeedsWeb: true,
+		DependsOn: []string{"httpx"}, Run: &NiktoAdapter{},
+	}
 }
 
 type niktoVuln struct {

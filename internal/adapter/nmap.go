@@ -10,23 +10,19 @@ import (
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
 // NmapAdapter executes and parses nmap.
-type NmapAdapter struct {
-	// Intrusive escalates the scan: full port range, version + script +
-	// OS detection.
-	Intrusive bool
-}
+type NmapAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *NmapAdapter) Name() string { return "nmap" }
-
-// Args builds the argv for a network scan. Output is emitted as XML on stdout.
-// OS detection (-O) needs root and would abort the whole scan for unprivileged
-// operators, so it is only added when running as root.
-func (a *NmapAdapter) Args(t *target.Target) []string {
-	if a.Intrusive {
+// nmapArgs builds the argv for a network scan. Output is emitted as XML on
+// stdout. Intrusive mode escalates the scan: full port range, version +
+// script + OS detection. OS detection (-O) needs root and would abort the
+// whole scan for unprivileged operators, so it is only added when running as
+// root.
+func nmapArgs(t *target.Target, intrusive bool) []string {
+	if intrusive {
 		args := []string{"-p-", "-sV", "-sC", "-Pn", "-T4", "-oX", "-"}
 		if os.Geteuid() == 0 {
 			args = append(args, "-O")
@@ -36,25 +32,30 @@ func (a *NmapAdapter) Args(t *target.Target) []string {
 	return []string{"-sV", "-Pn", "-T4", "-oX", "-", t.NetworkTarget()}
 }
 
-// Available reports whether the binary is present.
-func (a *NmapAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("nmap")
-	return tt != nil && tt.Present()
-}
-
-// Run executes nmap against the target and parses the service inventory.
-func (a *NmapAdapter) Run(ctx context.Context, r Runner, t *target.Target) (runner.Result, *service.Inventory, error) {
-	args := append([]string{"nmap"}, a.Args(t)...)
+// Run executes nmap against the target.
+func (a *NmapAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"nmap"}, nmapArgs(req.Target, req.Intrusive)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	inv, err := service.ParseNmapOutput(res.Stdout)
-	if err != nil {
-		return res, nil, err
-	}
+	var sfx tool.SideEffects
 	if res.NotFound {
-		return res, inv, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, inv, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, inv, nil
+	return res, sfx, nil
+}
+
+// NmapDefinition describes the nmap tool.
+func NmapDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "nmap",
+		Description: "network discovery",
+		Spec: &registry.Tool{Name: "nmap", Binary: "nmap", Category: "network",
+			Purpose: "port and service discovery", Profiles: []string{registry.ProfileQuick, registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 20 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageNetwork, Order: 0, Fanout: tool.FanoutSingle,
+		Run:            &NmapAdapter{},
+		BuildInventory: func(res runner.Result) (*service.Inventory, error) { return service.ParseNmapOutput(res.Stdout) },
+	}
 }

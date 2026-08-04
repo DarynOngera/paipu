@@ -11,6 +11,7 @@ import (
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
+	"securitypipeline/internal/tool"
 )
 
 // HydraAdapter performs online credential attacks with hydra. It is an
@@ -18,35 +19,40 @@ import (
 // explicitly authorized to test.
 type HydraAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *HydraAdapter) Name() string { return "hydra" }
-
-// Available reports whether the binary is present.
-func (a *HydraAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("hydra")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the attack command. -I ignores the restore file, -f stops on
-// the first confirmed credential, and -t bounds parallel tasks. The service
-// is encoded as a hydra target like ssh://host:22.
-func (a *HydraAdapter) Args(users, passes string, svc service.Service, host string) []string {
+// hydraArgs builds the attack command. -I ignores the restore file, -f stops
+// on the first confirmed credential, and -t bounds parallel tasks. The
+// service is encoded as a hydra target like ssh://host:22.
+func hydraArgs(users, passes string, svc service.Service, host string) []string {
 	return []string{"-L", users, "-P", passes, "-t", "4", "-f", "-I", serviceTarget(svc, host)}
 }
 
 // Run attacks the service and returns any confirmed credentials as critical
 // findings.
-func (a *HydraAdapter) Run(ctx context.Context, r Runner, users, passes string, svc service.Service, host string) (runner.Result, []finding.Finding, error) {
-	args := append([]string{"hydra"}, a.Args(users, passes, svc, host)...)
+func (a *HydraAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"hydra"}, hydraArgs(req.Wordlists.Users, req.Wordlists.Passwords, *req.Service, req.Host)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	findings := parseHydra(res.Stdout, host, svc.Port)
+	sfx := tool.SideEffects{Findings: parseHydra(res.Stdout, req.Host, req.Service.Port)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// HydraDefinition describes the hydra tool.
+func HydraDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "hydra",
+		Description: "online credential attack",
+		Spec: &registry.Tool{Name: "hydra", Binary: "hydra", Category: "intrusive",
+			Purpose: "online credential attack", Profiles: []string{registry.ProfileDeep},
+			Risk: "high", Intrusive: true, Timeout: 20 * time.Minute, VersionArgs: []string{"-h"}},
+		Stage: tool.StageIntrusive, Order: 2, Fanout: tool.FanoutPerService,
+		NeedsService: true, Intrusive: true, NeedsWordlists: true,
+		Services: []string{"ssh", "http", "postgres"}, Run: &HydraAdapter{},
+	}
 }
 
 // parseHydra extracts confirmed logins from lines like:

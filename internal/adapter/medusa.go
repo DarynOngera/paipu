@@ -11,6 +11,7 @@ import (
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
+	"securitypipeline/internal/tool"
 )
 
 // MedusaAdapter performs online credential attacks with medusa. It is an
@@ -18,19 +19,10 @@ import (
 // explicitly authorized to test.
 type MedusaAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *MedusaAdapter) Name() string { return "medusa" }
-
-// Available reports whether the binary is present.
-func (a *MedusaAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("medusa")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the attack command. -U/-P select wordlists, -M the module, -n
-// the target port, -t bounds parallel tasks, and -f stops on the first
-// confirmed credential.
-func (a *MedusaAdapter) Args(users, passes string, svc service.Service, host string) []string {
+// medusaArgs builds the attack command. -U/-P select wordlists, -M the
+// module, -n the target port, -t bounds parallel tasks, and -f stops on the
+// first confirmed credential.
+func medusaArgs(users, passes string, svc service.Service, host string) []string {
 	args := []string{"-h", host}
 	if svc.Port != 0 {
 		args = append(args, "-n", fmt.Sprintf("%d", svc.Port))
@@ -44,17 +36,31 @@ func (a *MedusaAdapter) Args(users, passes string, svc service.Service, host str
 
 // Run attacks the service and returns any confirmed credentials as critical
 // findings.
-func (a *MedusaAdapter) Run(ctx context.Context, r Runner, users, passes string, svc service.Service, host string) (runner.Result, []finding.Finding, error) {
-	args := append([]string{"medusa"}, a.Args(users, passes, svc, host)...)
+func (a *MedusaAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"medusa"}, medusaArgs(req.Wordlists.Users, req.Wordlists.Passwords, *req.Service, req.Host)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	findings := parseMedusa(res.Stdout, host, svc.Port)
+	sfx := tool.SideEffects{Findings: parseMedusa(res.Stdout, req.Host, req.Service.Port)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// MedusaDefinition describes the medusa tool.
+func MedusaDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "medusa",
+		Description: "parallel credential attack",
+		Spec: &registry.Tool{Name: "medusa", Binary: "medusa", Category: "intrusive",
+			Purpose: "parallel credential attack", Profiles: []string{registry.ProfileDeep},
+			Risk: "high", Intrusive: true, Timeout: 20 * time.Minute, VersionArgs: []string{"-V"}},
+		Stage: tool.StageIntrusive, Order: 3, Fanout: tool.FanoutPerService,
+		NeedsService: true, Intrusive: true, NeedsWordlists: true,
+		Services: []string{"ssh", "http", "postgres"}, Run: &MedusaAdapter{},
+	}
 }
 
 // medusaModule maps a service to the medusa module name.

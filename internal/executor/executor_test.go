@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
@@ -70,17 +71,25 @@ const masscanXML = `<masscan>
 func newTestReg() *registry.Registry {
 	// Pretend every tool is present so the plan includes them; the fake runner
 	// decides what actually happens per tool.
-	reg := registry.New()
-	for _, t := range registry.DefaultTools() {
-		cp := *t
+	specs := []*registry.Tool{}
+	for _, d := range adapter.Definitions() {
+		if d.Spec == nil {
+			continue
+		}
+		cp := *d.Spec
 		cp.MarkAvailable("test")
-		reg.Register(&cp)
+		specs = append(specs, &cp)
 	}
-	return reg
+	return registry.FromSpecs(specs)
 }
 
 func newExecutor(t *testing.T, fr *fakeRunner) (*Executor, *registry.Registry) {
 	t.Helper()
+	// Force the composite httpx adapter onto the ProjectDiscovery binary branch
+	// so the fake runner's JSON output is used regardless of what is installed
+	// on the host.
+	f := false
+	adapter.ForcePythonHttpxDetection(&f)
 	reg := newTestReg()
 	e := New(reg, logx.New(nil, logx.LevelErr))
 	e.Cmd = fr
@@ -227,13 +236,13 @@ func TestPipelineDuplicateFindingsMerged(t *testing.T) {
 func TestPlanGatingActiveTools(t *testing.T) {
 	reg := newTestReg()
 	tg := parseTgt(t, "example.com")
-	pl := plan.Build(reg, plan.Options{Profile: registry.ProfileStandard}, tg)
+	pl := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileStandard}, tg)
 	for _, s := range pl.Steps {
 		if s.Tool == "gobuster" || s.Tool == "feroxbuster" {
 			t.Fatalf("active tool %s in non-active plan", s.Tool)
 		}
 	}
-	plActive := plan.Build(reg, plan.Options{Profile: registry.ProfileStandard, Active: true}, tg)
+	plActive := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileStandard, Active: true}, tg)
 	found := false
 	for _, s := range plActive.Steps {
 		if s.Tool == "gobuster" {
@@ -248,7 +257,7 @@ func TestPlanGatingActiveTools(t *testing.T) {
 func TestPlanSkipsSubdomainToolsForIP(t *testing.T) {
 	reg := newTestReg()
 	tg := parseTgt(t, "127.0.0.1")
-	pl := plan.Build(reg, plan.Options{Profile: registry.ProfileDeep}, tg)
+	pl := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileDeep}, tg)
 	for _, s := range pl.Steps {
 		if s.Tool == "subfinder" || s.Tool == "amass" {
 			t.Fatalf("subdomain tool %s planned for IP target", s.Tool)
@@ -259,8 +268,8 @@ func TestPlanSkipsSubdomainToolsForIP(t *testing.T) {
 func TestPlanDeterministic(t *testing.T) {
 	reg := newTestReg()
 	tg := parseTgt(t, "example.com")
-	a := plan.Build(reg, plan.Options{Profile: registry.ProfileStandard}, tg)
-	b := plan.Build(reg, plan.Options{Profile: registry.ProfileStandard}, tg)
+	a := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileStandard}, tg)
+	b := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: registry.ProfileStandard}, tg)
 	if len(a.Steps) != len(b.Steps) {
 		t.Fatal("plan length differs")
 	}

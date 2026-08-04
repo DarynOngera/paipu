@@ -10,28 +10,18 @@ import (
 	"securitypipeline/internal/finding"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // NucleiAdapter runs template-based vulnerability scanning with nuclei.
-type NucleiAdapter struct {
-	// Intrusive runs additional `intrusive`-tagged templates.
-	Intrusive bool
-}
+type NucleiAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *NucleiAdapter) Name() string { return "nuclei" }
-
-// Available reports whether the binary is present.
-func (a *NucleiAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("nuclei")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the scan command. -jsonl produces one JSON object per finding.
-// -duc disables the template update check so scans run offline and bounded.
-func (a *NucleiAdapter) Args(urls []string) []string {
+// nucleiArgs builds the scan command. -jsonl produces one JSON object per
+// finding. -duc disables the template update check so scans run offline and
+// bounded. Intrusive mode adds `intrusive`-tagged templates.
+func nucleiArgs(urls []string, intrusive bool) []string {
 	args := []string{"-silent", "-jsonl", "-no-color", "-duc", "-stats", "-o", "-"}
-	if a.Intrusive {
+	if intrusive {
 		args = append(args, "-tags", "intrusive")
 	}
 	for _, u := range urls {
@@ -60,20 +50,33 @@ type nucleiJSONLine struct {
 }
 
 // Run scans the URLs and returns normalized findings.
-func (a *NucleiAdapter) Run(ctx context.Context, r Runner, urls []string) (runner.Result, []finding.Finding, error) {
-	if len(urls) == 0 {
-		return runner.Result{}, nil, nil
+func (a *NucleiAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if len(req.URLs) == 0 {
+		return runner.Result{}, tool.SideEffects{}, nil
 	}
-	args := append([]string{"nuclei"}, a.Args(urls)...)
+	args := append([]string{"nuclei"}, nucleiArgs(req.URLs, req.Intrusive)...)
 	res := r.Run(ctx, runner.Options{Timeout: 30 * time.Minute}, args...)
-	findings := parseNucleiJSON(res.Stdout)
+	sfx := tool.SideEffects{Findings: parseNucleiJSON(res.Stdout)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// NucleiDefinition describes the nuclei tool.
+func NucleiDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "nuclei",
+		Description: "template-based vulnerability scanning",
+		Spec: &registry.Tool{Name: "nuclei", Binary: "nuclei", Category: "vuln",
+			Purpose: "template-based vulnerability scanning", Profiles: []string{registry.ProfileQuick, registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 30 * time.Minute, VersionArgs: []string{"-version"}},
+		Stage: tool.StageVuln, Order: 0, Fanout: tool.FanoutURLsBatch, NeedsWeb: true,
+		DependsOn: []string{"httpx"}, Run: &NucleiAdapter{},
+	}
 }
 
 func parseNucleiJSON(out string) []finding.Finding {
@@ -89,9 +92,7 @@ func parseNucleiJSON(out string) []finding.Finding {
 			continue
 		}
 		fType := l.Type
-		cve := ""
 		if len(l.Info.Classification.CVEIDs) > 0 {
-			cve = l.Info.Classification.CVEIDs[0]
 			fType = "cve"
 		}
 		title := l.Info.Name
@@ -121,7 +122,6 @@ func parseNucleiJSON(out string) []finding.Finding {
 			Confidence:  "high",
 			Timestamp:   time.Now().UTC().Format(time.RFC3339),
 		}
-		_ = cve
 		f.ID = finding.MakeID("nuclei", f.Key())
 		findings = append(findings, f)
 	}
