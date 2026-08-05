@@ -10,6 +10,7 @@ import (
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
 // MasscanAdapter performs high-speed port scanning with masscan. It is part
@@ -17,33 +18,37 @@ import (
 // the local user lacks privileges the tool result is honestly marked failed.
 type MasscanAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *MasscanAdapter) Name() string { return "masscan" }
-
-// Available reports whether the binary is present.
-func (a *MasscanAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("masscan")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the scan command. All 65535 TCP ports are probed at a bounded
-// rate; results are emitted as XML on stdout.
-func (a *MasscanAdapter) Args(t *target.Target) []string {
+// masscanArgs builds the scan command. All 65535 TCP ports are probed at a
+// bounded rate; results are emitted as XML on stdout.
+func masscanArgs(t *target.Target) []string {
 	return []string{"-p-", "--rate", "1000", "-oX", "-", t.NetworkTarget()}
 }
 
-// Run executes masscan and returns the result plus any services it found.
-func (a *MasscanAdapter) Run(ctx context.Context, r Runner, t *target.Target) (runner.Result, []service.Service, error) {
-	args := append([]string{"masscan"}, a.Args(t)...)
+// Run executes masscan and returns any services it found.
+func (a *MasscanAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"masscan"}, masscanArgs(req.Target)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	services := parseMasscanXML([]byte(res.Stdout))
+	sfx := tool.SideEffects{Services: parseMasscanXML([]byte(res.Stdout))}
 	if res.NotFound {
-		return res, services, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, services, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, services, nil
+	return res, sfx, nil
+}
+
+// MasscanDefinition describes the masscan tool.
+func MasscanDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "masscan",
+		Description: "high-speed port scanning",
+		Spec: &registry.Tool{Name: "masscan", Binary: "masscan", Category: "network",
+			Purpose: "high-speed port scanning", Profiles: []string{registry.ProfileDeep},
+			Risk: "medium", Timeout: 20 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageNetwork, Order: 2, Fanout: tool.FanoutSingle,
+		Run: &MasscanAdapter{},
+	}
 }
 
 type masscanRun struct {

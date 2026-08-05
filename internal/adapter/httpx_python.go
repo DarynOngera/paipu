@@ -11,15 +11,29 @@ import (
 
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
+	"securitypipeline/internal/tool"
 )
 
 var titleRe = regexp.MustCompile(`(?is)<title[^>]*>\s*(.*?)\s*</title>`)
+
+// pythonHttpxOverride, when non-nil, forces the result of isPythonHttpx so
+// tests can exercise either branch of the composite httpx adapter
+// deterministically regardless of what is installed on the host.
+var pythonHttpxOverride *bool
+
+// ForcePythonHttpxDetection overrides the automatic detection of the Python
+// HTTPX client; pass nil to restore automatic detection. Tests use this to
+// pin the composite httpx adapter to one branch.
+func ForcePythonHttpxDetection(forced *bool) { pythonHttpxOverride = forced }
 
 // isPythonHttpx reports whether the `httpx` on PATH is the Python HTTPX
 // client (a next-generation HTTP client) rather than ProjectDiscovery httpx.
 // The registry marks the latter via a strict version probe; this checks the
 // installed file directly.
 func isPythonHttpx() bool {
+	if pythonHttpxOverride != nil {
+		return *pythonHttpxOverride
+	}
 	path, err := exec.LookPath("httpx")
 	if err != nil {
 		return false
@@ -42,20 +56,19 @@ func isPythonHttpx() bool {
 // ProjectDiscovery httpx binary is unavailable.
 type HttpxPythonAdapter struct{}
 
-// Name returns the tool name.
-func (a *HttpxPythonAdapter) Name() string { return "httpx-python" }
-
-// Available reports whether the Python HTTPX client is on PATH.
-func (a *HttpxPythonAdapter) Available() bool { return isPythonHttpx() }
-
-// probeOne requests a single URL and returns the response status code.
-func probeOne(ctx context.Context, r Runner, url string) (int, string) {
+// probeOne requests a single URL and returns the response status code. The
+// Python HTTPX client exits non-zero for non-2xx responses, so correctness
+// comes from the parsed status line rather than the exit code.
+func probeOne(ctx context.Context, r runner.Command, url string) (int, string) {
 	args := []string{"-m", "GET", "--follow-redirects", "--timeout", "5", url}
 	res := r.Run(ctx, runner.Options{Timeout: 15 * time.Second}, append([]string{"httpx"}, args...)...)
-	if res.NotFound || res.TimedOut || res.ExitCode != 0 {
+	if res.NotFound || res.TimedOut {
 		return 0, ""
 	}
 	code := parseStatusLine(res.Stdout)
+	if code == 0 {
+		return 0, ""
+	}
 	title := ""
 	if m := titleRe.FindStringSubmatch(res.Stdout); len(m) > 1 {
 		title = strings.TrimSpace(m[1])
@@ -81,13 +94,15 @@ func parseStatusLine(out string) int {
 	return 0
 }
 
-// Run probes the endpoints and returns live targets.
-func (a *HttpxPythonAdapter) Run(ctx context.Context, r Runner, endpoints []string) ([]service.WebTarget, error) {
-	if !a.Available() {
-		return nil, ErrToolUnavailable
+// Run probes the endpoints and returns live targets. The synthesized result
+// carries the confirmed URLs as stdout evidence for the raw log.
+func (a *HttpxPythonAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if !isPythonHttpx() {
+		return runner.Result{Command: []string{"httpx"}, NotFound: true}, tool.SideEffects{}, ErrToolUnavailable
 	}
 	targets := []service.WebTarget{}
-	for _, ep := range endpoints {
+	var lines []string
+	for _, ep := range req.URLs {
 		url := fullURL(ep)
 		scheme, host, port := splitEndpoint(ep)
 		code, title := probeOne(ctx, r, url)
@@ -103,8 +118,10 @@ func (a *HttpxPythonAdapter) Run(ctx context.Context, r Runner, endpoints []stri
 			Title:  title,
 			Source: "httpx-python",
 		})
+		lines = append(lines, url)
 	}
-	return targets, nil
+	res := runner.Result{Command: []string{"httpx", "python-fallback"}, ExitCode: 0, Stdout: strings.Join(lines, "\n")}
+	return res, tool.SideEffects{WebTargets: targets}, nil
 }
 
 // fullURL ensures the endpoint has an http(s) scheme for the Python client.

@@ -7,11 +7,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os/exec"
 	"strings"
 	"syscall"
 	"time"
 )
+
+// Command executes argv arrays. Run is the production implementation; tests
+// may substitute a fake to keep pipeline tests hermetic.
+type Command interface {
+	Run(ctx context.Context, opts Options, argv ...string) Result
+}
 
 // Result captures everything about a single tool execution.
 type Result struct {
@@ -33,6 +40,11 @@ type Options struct {
 	Timeout time.Duration
 	Env     []string
 	Dir     string
+	// Stdout and Stderr, when non-nil, receive the child's output as it
+	// streams in addition to the buffered copy captured in Result. This lets
+	// callers show live output without losing evidence capture.
+	Stdout io.Writer
+	Stderr io.Writer
 }
 
 // Run executes argv[0] with argv[1:] and no shell. A non-zero Options.Timeout
@@ -59,8 +71,16 @@ func Run(ctx context.Context, opts Options, argv ...string) Result {
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	if opts.Stdout != nil {
+		cmd.Stdout = io.MultiWriter(&stdout, opts.Stdout)
+	} else {
+		cmd.Stdout = &stdout
+	}
+	if opts.Stderr != nil {
+		cmd.Stderr = io.MultiWriter(&stderr, opts.Stderr)
+	} else {
+		cmd.Stderr = &stderr
+	}
 
 	rctx := ctx
 	cancel := func() {}

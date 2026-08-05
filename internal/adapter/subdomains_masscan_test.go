@@ -6,6 +6,7 @@ import (
 
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
 func TestParseMasscanXML(t *testing.T) {
@@ -93,12 +94,12 @@ func TestAmassAdapterTwoPhase(t *testing.T) {
 	}
 	fr := &fakeSubdomRunner{dbNames: "www.example.com\napi.example.com\n"}
 	a := &AmassAdapter{}
-	res, names, err := a.Run(context.Background(), fr, trg)
+	res, sfx, err := a.Run(context.Background(), fr, tool.Request{Target: trg})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 2 {
-		t.Fatalf("names = %+v", names)
+	if len(sfx.Subdomains) != 2 {
+		t.Fatalf("names = %+v", sfx.Subdomains)
 	}
 	// Evidence returned is the database read-back command.
 	if res.Command[1] != "db" {
@@ -114,7 +115,7 @@ func TestAmassAdapterMissing(t *testing.T) {
 	fr := &fakeSubdomRunner{}
 	fr.dbNames = ""
 	a := &AmassAdapter{}
-	_, _, err = a.Run(context.Background(), fr, trg)
+	_, _, err = a.Run(context.Background(), fr, tool.Request{Target: trg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,12 +128,12 @@ func TestSubfinderAdapter(t *testing.T) {
 	}
 	fr := &fakeSubdomRunner{dbNames: "www.example.com\n"}
 	a := &SubfinderAdapter{}
-	res, names, err := a.Run(context.Background(), fr, trg)
+	res, sfx, err := a.Run(context.Background(), fr, tool.Request{Target: trg})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 1 || names[0] != "www.example.com" {
-		t.Fatalf("names = %+v", names)
+	if len(sfx.Subdomains) != 1 || sfx.Subdomains[0] != "www.example.com" {
+		t.Fatalf("names = %+v", sfx.Subdomains)
 	}
 	if len(res.Command) < 4 || res.Command[3] != "-silent" {
 		t.Fatalf("subfinder should run silent, got %v", res.Command)

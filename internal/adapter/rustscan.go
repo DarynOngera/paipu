@@ -9,43 +9,47 @@ import (
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
 // RustscanAdapter performs fast port scanning with rustscan.
-type RustscanAdapter struct {
-	// Intrusive disables batch limiting so all ports are scanned at once.
-	Intrusive bool
-}
+type RustscanAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *RustscanAdapter) Name() string { return "rustscan" }
-
-// Available reports whether the binary is present.
-func (a *RustscanAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("rustscan")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the scan command; -g gives greppable output.
-func (a *RustscanAdapter) Args(t *target.Target) []string {
-	if a.Intrusive {
+// rustscanArgs builds the scan command; -g gives greppable output. Intrusive
+// mode disables batch limiting so all ports are scanned at once.
+func rustscanArgs(t *target.Target, intrusive bool) []string {
+	if intrusive {
 		return []string{"-a", t.NetworkTarget(), "-g", "-b", "65535"}
 	}
 	return []string{"-a", t.NetworkTarget(), "-g"}
 }
 
-// Run scans the target and returns the result plus discovered ports.
-func (a *RustscanAdapter) Run(ctx context.Context, r Runner, t *target.Target) (runner.Result, []string, error) {
-	args := append([]string{"rustscan"}, a.Args(t)...)
+// Run scans the target. Discovered ports are not merged into the inventory
+// because rustscan does not fingerprint services, so no side effects are
+// returned.
+func (a *RustscanAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"rustscan"}, rustscanArgs(req.Target, req.Intrusive)...)
 	res := r.Run(ctx, runner.Options{Timeout: 10 * time.Minute}, args...)
-	ports := parseRustscan(res.Stdout)
 	if res.NotFound {
-		return res, ports, ErrToolUnavailable
+		return res, tool.SideEffects{}, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, ports, ErrToolTimedOut
+		return res, tool.SideEffects{}, ErrToolTimedOut
 	}
-	return res, ports, nil
+	return res, tool.SideEffects{}, nil
+}
+
+// RustscanDefinition describes the rustscan tool.
+func RustscanDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "rustscan",
+		Description: "fast port scanning",
+		Spec: &registry.Tool{Name: "rustscan", Binary: "rustscan", Category: "network",
+			Purpose: "fast port scanning", Profiles: []string{registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 10 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageNetwork, Order: 1, Fanout: tool.FanoutSingle,
+		Run: &RustscanAdapter{},
+	}
 }
 
 // parseRustscan extracts ports from greppable lines like "open 127.0.0.1:22".

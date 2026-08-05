@@ -1,5 +1,8 @@
 // Package executor runs a plan deterministically, with bounded concurrency
 // and dependency gating, and collects raw results, inventory and findings.
+// It is fully driven by the tool definitions: each planned step is expanded
+// according to its fan-out shape and prereq gates, and side effects are merged
+// back into the run.
 package executor
 
 import (
@@ -12,12 +15,14 @@ import (
 
 	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/finding"
+	"securitypipeline/internal/live"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
 	"securitypipeline/internal/service"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
 // Status classifies a tool's execution outcome.
@@ -60,6 +65,13 @@ type Executor struct {
 	Log           *logx.Logger
 	Cmd           CommandRunner
 	MaxConcurrent int
+	// Live, when non-nil, receives status updates and streamed tool output
+	// for the real-time dashboard. Tests leave it nil.
+	Live *live.Sink
+	// Defs overrides the tool catalog. When nil, the built-in adapter catalog
+	// is used. Tests inject custom definitions here to exercise adding new
+	// tools without touching the catalog.
+	Defs []tool.Definition
 }
 
 // New returns an executor with sane defaults.
@@ -105,88 +117,177 @@ func (r *Run) findResult(tool string) *ToolResult {
 	return nil
 }
 
+// catalog returns the tool definitions driving planning and execution.
+func (e *Executor) catalog() []tool.Definition {
+	if e.Defs != nil {
+		return e.Defs
+	}
+	return adapter.Definitions()
+}
+
 // Run executes the assessment for the target and options.
 func (e *Executor) Run(ctx context.Context, t *target.Target, opts plan.Options) *Run {
+	defs := e.catalog()
 	run := &Run{
 		Target:    t.Raw,
 		Profile:   opts.Profile,
-		Intrusive: opts.Intrusive,
+		Intrusive: opts.Intrusive && opts.Authorized,
 		StartedAt: time.Now().UTC(),
 		Inventory: &service.Inventory{Host: t.Host, Services: []service.Service{}},
-		Plan:      plan.Build(e.Reg, opts, t),
+		Plan:      plan.Build(e.Reg, defs, opts, t),
 	}
 	defer func() {
 		run.FinishedAt = time.Now().UTC()
 		run.Duration = run.FinishedAt.Sub(run.StartedAt)
 		run.Findings = finding.Deduplicate(run.AllFindings)
+		run.Subdomains = uniqueSorted(run.Subdomains)
 	}()
 
-	e.runNetworkTier(ctx, t, opts, run)
-	e.runProbeTier(ctx, t, opts, run)
-	if len(run.WebTargets) > 0 {
-		e.runContentTier(ctx, opts, run)
-		e.runVulnTier(ctx, opts, run)
-	} else {
-		e.Log.Info("executor", "no live web targets; skipping crawl/content/vuln stages")
+	if opts.Intrusive && opts.Authorized {
+		e.warn("intrusive", "intrusive tools enabled: exploitation/credential tools will run against the target")
 	}
-	e.runIntrusiveTier(ctx, opts, run)
+
+	idx := tool.Index(defs)
+
+	if e.Live != nil {
+		for _, s := range run.Plan.Steps {
+			e.Live.AddTool(s.Tool, string(s.Stage))
+		}
+	}
+
+	e.runTier(ctx, run, t, opts, idx, plan.StageNetwork)
+	e.runTier(ctx, run, t, opts, idx, plan.StageIaC)
+
+	switch {
+	case opts.NoWeb:
+		e.log("http", "--no-web: skipping HTTP probing")
+	case len(run.Inventory.HTTPEndpoints()) == 0:
+		e.log("http", "no HTTP services discovered; skipping web stages")
+	default:
+		e.runTier(ctx, run, t, opts, idx, plan.StageProbe)
+		if len(run.WebTargets) == 0 {
+			e.log("http", "no live web targets; skipping crawl/content/vuln stages")
+		} else {
+			e.runTier(ctx, run, t, opts, idx, plan.StageCrawl, plan.StageContent, plan.StageParam)
+			if opts.NoVuln {
+				e.log("vuln", "--no-vuln: skipping vulnerability assessment")
+			} else {
+				e.runTier(ctx, run, t, opts, idx, plan.StageVuln)
+			}
+		}
+	}
+	e.runTier(ctx, run, t, opts, idx, plan.StageIntrusive)
 	return run
 }
 
-// netOutcome carries one network tool's result plus any discovered services
-// (masscan) or subdomains (amass/subfinder) to merge into the run.
-type netOutcome struct {
-	res        ToolResult
-	services   []service.Service
-	subdomains []string
+// LiveStatus forwards a dashboard status update when live mode is active.
+func (e *Executor) LiveStatus(tool, state, detail string) {
+	if e.Live != nil {
+		e.Live.Status(tool, state, detail)
+	}
 }
 
-// runNetworkTier runs nmap, rustscan and friends concurrently (bounded).
-func (e *Executor) runNetworkTier(ctx context.Context, t *target.Target, opts plan.Options, run *Run) {
-	var networkTools []string
-	for _, s := range run.Plan.Steps {
-		if s.Stage == plan.StageNetwork {
-			networkTools = append(networkTools, s.Tool)
-		}
+// liveStatusFromResults marks a tool row finished based on its first result.
+func (e *Executor) liveStatusFromResults(tool string, results []ToolResult) {
+	if e.Live == nil || len(results) == 0 {
+		return
 	}
-	if len(networkTools) == 0 {
+	tr := results[0]
+	detail := tr.Duration.Round(time.Second).String()
+	if tr.Err != "" {
+		detail = tr.Err
+	}
+	e.Live.Status(tool, mapLiveStatus(tr.Status), detail)
+}
+
+func mapLiveStatus(s Status) string {
+	switch s {
+	case StatusSuccess:
+		return live.StateOK
+	case StatusFailed:
+		return live.StateFailed
+	case StatusTimedOut:
+		return live.StateTimedOut
+	case StatusUnavailable:
+		return live.StateUnavailable
+	case StatusSkipped:
+		return live.StateSkipped
+	}
+	return live.StateFailed
+}
+
+// log routes a stage message to the live pane when active, otherwise to the
+// configured logger at info level.
+func (e *Executor) log(stage, msg string) {
+	if e.Live != nil {
+		e.Live.Line(stage, msg)
+		return
+	}
+	e.Log.Info(stage, msg)
+}
+
+// warn routes a warning to the live pane when active, otherwise to the
+// configured logger at warn level.
+func (e *Executor) warn(stage, msg string) {
+	if e.Live != nil {
+		e.Live.Line(stage, msg)
+		return
+	}
+	e.Log.Warn(stage, msg)
+}
+
+// runTier executes every planned step whose stage is in stages, with bounded
+// concurrency. Side effects are merged into the run after each step.
+func (e *Executor) runTier(ctx context.Context, run *Run, t *target.Target, opts plan.Options, defs map[string]tool.Definition, stages ...plan.Stage) {
+	steps := tierSteps(run.Plan, stages...)
+	if len(steps) == 0 {
 		return
 	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, e.MaxConcurrent)
 	var mu sync.Mutex
 	var extra []service.Service
-	var subdomains []string
-	for _, name := range networkTools {
+	for _, s := range steps {
+		def, ok := defs[s.Tool]
+		if !ok {
+			continue
+		}
 		wg.Add(1)
-		go func(name string) {
+		go func(s plan.Step, def tool.Definition) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			e.Log.Info("network", fmt.Sprintf("starting %s against %s", name, t.Raw))
-			out := e.execNetworkTool(ctx, t, opts, name)
+			e.LiveStatus(def.Name, live.StateRunning, "")
+			e.log(string(def.Stage), fmt.Sprintf("starting %s", def.Name))
+			results, sfx := e.execStep(ctx, run, t, opts, def)
+			e.liveStatusFromResults(def.Name, results)
 			mu.Lock()
-			run.Results = append(run.Results, out.res)
-			extra = append(extra, out.services...)
-			subdomains = append(subdomains, out.subdomains...)
-			mu.Unlock()
-			if out.res.Status == StatusSuccess {
-				e.Log.Info("network", fmt.Sprintf("%s completed exit=%d duration=%s", name, out.res.ExitCode, out.res.Duration.Round(time.Millisecond)))
-			} else {
-				e.Log.Warn("network", fmt.Sprintf("%s %s: %s", name, out.res.Status, out.res.Err))
+			defer mu.Unlock()
+			for i := range results {
+				run.Results = append(run.Results, results[i])
 			}
-		}(name)
+			extra = append(extra, sfx.Services...)
+			run.Subdomains = append(run.Subdomains, sfx.Subdomains...)
+			run.WebTargets = append(run.WebTargets, sfx.WebTargets...)
+			mergeWebTech(run.WebTargets, sfx.WebTech)
+			run.AllFindings = append(run.AllFindings, sfx.Findings...)
+		}(s, def)
 	}
 	wg.Wait()
 
-	// Build inventory from nmap when available.
-	nmapRes := run.findResult("nmap")
-	if nmapRes != nil && nmapRes.Status == StatusSuccess {
-		inv, err := service.ParseNmapOutput(nmapRes.Stdout)
-		if err == nil {
-			run.Inventory = inv
-		} else {
-			e.Log.Warn("network", "nmap output did not parse: "+err.Error())
+	// A BuildInventory step (nmap) seeds the base inventory from its stdout.
+	for _, s := range steps {
+		def, ok := defs[s.Tool]
+		if !ok || def.BuildInventory == nil {
+			continue
+		}
+		if tr := run.findResult(s.Tool); tr != nil && tr.Status == StatusSuccess {
+			inv, err := def.BuildInventory(runner.Result{Stdout: tr.Stdout})
+			if err == nil && inv != nil {
+				run.Inventory = inv
+			} else {
+				e.warn("network", "nmap output did not parse: "+errText(err))
+			}
 		}
 	}
 	// Merge ports reported by other network tools (e.g. masscan) that nmap missed.
@@ -195,68 +296,144 @@ func (e *Executor) runNetworkTier(ctx context.Context, t *target.Target, opts pl
 			run.Inventory.Services = append(run.Inventory.Services, s)
 		}
 	}
-	run.Subdomains = subdomains
-	sort.Strings(run.Subdomains)
-	e.Log.Info("network", fmt.Sprintf("discovered %d services (%d http)", len(run.Inventory.Services), len(run.Inventory.HTTP())))
-	if len(run.Subdomains) > 0 {
-		e.Log.Info("network", fmt.Sprintf("discovered %d subdomains", len(run.Subdomains)))
+
+	for _, s := range stages {
+		if s == plan.StageNetwork {
+			e.log("network", fmt.Sprintf("discovered %d services (%d http)", len(run.Inventory.Services), len(run.Inventory.HTTP())))
+			if len(run.Subdomains) > 0 {
+				e.log("network", fmt.Sprintf("discovered %d subdomains", len(run.Subdomains)))
+			}
+		}
 	}
 }
 
-func (e *Executor) execNetworkTool(ctx context.Context, t *target.Target, opts plan.Options, name string) netOutcome {
-	out := netOutcome{res: ToolResult{Tool: name, Stage: string(plan.StageNetwork), StartedAt: time.Now().UTC()}}
-	tr := &out.res
-	tool := e.Reg.Get(name)
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return out
+// execStep runs one planned step. It expands the step according to its fan-out
+// shape, honoring prereq gates, and returns one result per fan-out unit plus
+// the accumulated side effects.
+func (e *Executor) execStep(ctx context.Context, run *Run, t *target.Target, opts plan.Options, def tool.Definition) ([]ToolResult, tool.SideEffects) {
+	stage := string(def.Stage)
+	skipped := func(reason string) ([]ToolResult, tool.SideEffects) {
+		return []ToolResult{{Tool: def.Name, Stage: stage, Status: StatusSkipped, StartedAt: time.Now().UTC(), Err: reason}}, tool.SideEffects{}
 	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return out
+	unavailable := func(reason string) ([]ToolResult, tool.SideEffects) {
+		return []ToolResult{{Tool: def.Name, Stage: stage, Status: StatusUnavailable, StartedAt: time.Now().UTC(), Err: reason}}, tool.SideEffects{}
 	}
 
-	var res runner.Result
-	switch name {
-	case "nmap":
-		a := &adapter.NmapAdapter{Intrusive: opts.Intrusive}
-		res, _, _ = a.Run(ctx, e.Cmd, t)
-	case "rustscan":
-		a := &adapter.RustscanAdapter{Intrusive: opts.Intrusive}
-		res, _, _ = a.Run(ctx, e.Cmd, t)
-	case "masscan":
-		a := &adapter.MasscanAdapter{}
-		r, svcs, err := a.Run(ctx, e.Cmd, t)
-		res = r
-		out.services = svcs
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	case "amass":
-		a := &adapter.AmassAdapter{}
-		r, names, err := a.Run(ctx, e.Cmd, t)
-		res = r
-		out.subdomains = names
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	case "subfinder":
-		a := &adapter.SubfinderAdapter{}
-		r, names, err := a.Run(ctx, e.Cmd, t)
-		res = r
-		out.subdomains = names
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	default:
-		tr.Status = StatusSkipped
-		tr.Err = "adapter not implemented"
-		return out
+	// Cataloged but not yet implemented: record an honest skipped row.
+	if def.Run == nil {
+		return skipped("not implemented")
 	}
-	fillResult(tr, res, tool)
-	return out
+
+	rt := e.Reg.Get(def.Name)
+	if !def.RunAlways {
+		if rt == nil || rt.Status() == registry.Missing {
+			return unavailable("tool not installed")
+		}
+		if rt.Status() == registry.Disabled {
+			return unavailable("tool present but incompatible")
+		}
+	}
+
+	if def.NeedsWordlist && adapter.FindWordlist() == "" {
+		return skipped("no wordlist available")
+	}
+	users, passes := credentialLists(opts)
+	if def.NeedsWordlists && (users == "" || passes == "") {
+		return skipped("no credential wordlists available")
+	}
+
+	var urls []string
+	if def.NeedsHTTP {
+		urls = run.Inventory.HTTPEndpoints()
+	} else {
+		urls = webURLs(run.WebTargets)
+	}
+	if def.NeedsHTTP && len(urls) == 0 {
+		return skipped("no HTTP services discovered")
+	}
+	if def.NeedsWeb && len(webURLs(run.WebTargets)) == 0 {
+		return skipped("no live web targets")
+	}
+	svcs := eligibleServices(run.Inventory, def)
+	if def.NeedsService && len(svcs) == 0 {
+		return skipped("no eligible credential services discovered")
+	}
+
+	host := run.Inventory.Host
+	if host == "" {
+		host = run.Target
+	}
+
+	var results []ToolResult
+	var sfx tool.SideEffects
+	switch def.Fanout {
+	case tool.FanoutURLsBatch:
+		if len(urls) == 0 {
+			return skipped("no live web targets")
+		}
+		tr, unit := e.execUnit(ctx, def, rt, tool.Request{URLs: urls, Intrusive: opts.Intrusive})
+		results = append(results, tr)
+		sfx = unit
+	case tool.FanoutPerURL:
+		if len(urls) == 0 {
+			return skipped("no live web targets")
+		}
+		for _, u := range urls {
+			tr, unit := e.execUnit(ctx, def, rt, tool.Request{URL: u, Intrusive: opts.Intrusive})
+			results = append(results, tr)
+			sfx = mergeSideEffects(sfx, unit)
+		}
+	case tool.FanoutPerService:
+		for _, svc := range svcs {
+			cp := svc
+			tr, unit := e.execUnit(ctx, def, rt, tool.Request{
+				Service: &cp, Host: host,
+				Wordlists: plan.Wordlists{Users: users, Passwords: passes},
+				Intrusive: opts.Intrusive,
+			})
+			results = append(results, tr)
+			sfx = mergeSideEffects(sfx, unit)
+		}
+	default: // FanoutSingle
+		tr, unit := e.execUnit(ctx, def, rt, tool.Request{Target: t, Intrusive: opts.Intrusive})
+		results = append(results, tr)
+		sfx = unit
+	}
+	return results, sfx
+}
+
+// execUnit runs one fan-out unit of a tool and returns its result plus side
+// effects. When live mode is active, the tool's stdout/stderr stream into the
+// dashboard as they are produced.
+func (e *Executor) execUnit(ctx context.Context, def tool.Definition, rt *registry.Tool, req tool.Request) (ToolResult, tool.SideEffects) {
+	cmd := e.Cmd
+	if e.Live != nil {
+		cmd = &liveRunner{inner: cmd, sink: e.Live, tool: def.Name}
+	}
+	tr := ToolResult{Tool: def.Name, Stage: string(def.Stage), StartedAt: time.Now().UTC()}
+	res, sfx, err := def.Run.Run(ctx, cmd, req)
+	fillResult(&tr, res, rt)
+	if err != nil && tr.Err == "" {
+		tr.Err = err.Error()
+	}
+	return tr, sfx
+}
+
+// liveRunner decorates a command runner so each execution streams into the
+// live sink prefixed by the tool name. Evidence capture is unaffected because
+// the underlying runner still buffers output into its Result.
+type liveRunner struct {
+	inner runner.Command
+	sink  *live.Sink
+	tool  string
+}
+
+func (l *liveRunner) Run(ctx context.Context, opts runner.Options, argv ...string) runner.Result {
+	if l.sink != nil {
+		opts.Stdout = l.sink.LineWriter(l.tool)
+		opts.Stderr = l.sink.LineWriter(l.tool)
+	}
+	return l.inner.Run(ctx, opts, argv...)
 }
 
 // fillResult copies a runner result into a ToolResult and classifies its
@@ -270,7 +447,9 @@ func fillResult(tr *ToolResult, res runner.Result, tool *registry.Tool) {
 	tr.ExitCode = res.ExitCode
 	tr.TimedOut = res.TimedOut
 	tr.Duration = res.Duration
-	tr.Version = tool.Version()
+	if tool != nil {
+		tr.Version = tool.Version()
+	}
 
 	switch {
 	case res.NotFound:
@@ -307,335 +486,42 @@ func stderrFailure(res runner.Result) string {
 	return firstNonEmptyLine(res.Stderr)
 }
 
-// runProbeTier probes HTTP services once the inventory exists.
-func (e *Executor) runProbeTier(ctx context.Context, t *target.Target, opts plan.Options, run *Run) {
-	if opts.NoWeb {
-		e.Log.Info("http", "--no-web: skipping HTTP probing")
-		return
-	}
-	if !hasStep(run.Plan, "httpx") {
-		return
-	}
-	endpoints := run.Inventory.HTTPEndpoints()
-	if len(endpoints) == 0 {
-		e.Log.Info("http", "no HTTP services discovered; skipping web stages")
-		return
-	}
-	e.Log.Info("http", fmt.Sprintf("probing %d HTTP services with httpx", len(endpoints)))
+// ---------- helpers ----------
 
-	tr := ToolResult{Tool: "httpx", Stage: string(plan.StageProbe), StartedAt: time.Now().UTC()}
-	httpxTool := e.Reg.Get("httpx")
-	if httpxTool != nil && httpxTool.Status() == registry.Available {
-		a := &adapter.HttpxAdapter{}
-		res, targets, _ := a.Run(ctx, e.Cmd, endpoints)
-		tr.Command = res.Command
-		tr.Stdout = res.Stdout
-		tr.Stderr = res.Stderr
-		tr.ExitCode = res.ExitCode
-		tr.TimedOut = res.TimedOut
-		tr.Duration = res.Duration
-		tr.Version = httpxTool.Version()
-		if res.NotFound {
-			tr.Status = StatusUnavailable
-		} else if res.TimedOut {
-			tr.Status = StatusTimedOut
-		} else if res.ExitCode != 0 {
-			tr.Status = StatusFailed
-			tr.Err = fmt.Sprintf("exit code %d", res.ExitCode)
-		} else {
-			tr.Status = StatusSuccess
-			run.WebTargets = targets
-		}
-	} else if pythonProbeAvailable() {
-		a := &adapter.HttpxPythonAdapter{}
-		targets, err := a.Run(ctx, e.Cmd, endpoints)
-		tr.Status = StatusSuccess
-		tr.Version = "python httpx client"
-		if err != nil {
-			tr.Status = StatusFailed
-			tr.Err = err.Error()
-		} else {
-			run.WebTargets = targets
-		}
-	} else {
-		tr.Status = StatusUnavailable
-		tr.Err = "no usable httpx binary found"
-	}
-	run.Results = append(run.Results, tr)
-	e.Log.Info("http", fmt.Sprintf("confirmed %d live web targets", len(run.WebTargets)))
-}
-
-func pythonProbeAvailable() bool {
-	a := &adapter.HttpxPythonAdapter{}
-	return a.Available()
-}
-
-// runContentTier runs crawl/content discovery against live web targets.
-func (e *Executor) runContentTier(ctx context.Context, opts plan.Options, run *Run) {
-	var tools []string
-	for _, s := range run.Plan.Steps {
-		if s.Stage == plan.StageCrawl || s.Stage == plan.StageContent {
-			tools = append(tools, s.Tool)
-		}
-	}
-	if len(tools) == 0 {
-		return
-	}
-	urls := webURLs(run.WebTargets)
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, e.MaxConcurrent)
-	var mu sync.Mutex
-	for _, name := range tools {
-		wg.Add(1)
-		go func(name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			res := e.execContentTool(ctx, name, urls)
-			mu.Lock()
-			run.Results = append(run.Results, res)
-			mu.Unlock()
-		}(name)
-	}
-	wg.Wait()
-}
-
-func (e *Executor) execContentTool(ctx context.Context, name string, urls []string) ToolResult {
-	tr := ToolResult{Tool: name, Stage: stageFor(name), StartedAt: time.Now().UTC()}
-	tool := e.Reg.Get(name)
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return tr
-	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return tr
-	}
-
-	var res runner.Result
-	switch name {
-	case "katana":
-		a := &adapter.KatanaAdapter{}
-		r, _, err := a.Run(ctx, e.Cmd, urls)
-		res = r
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	case "gobuster":
-		wordlist := adapter.FindWordlist()
-		if wordlist == "" {
-			tr.Status = StatusSkipped
-			tr.Err = "no wordlist available"
-			return tr
-		}
-		a := &adapter.GobusterAdapter{}
-		// Run against the first live target only; bounded fan-out.
-		r, _, err := a.Run(ctx, e.Cmd, urls[0], wordlist)
-		res = r
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	default:
-		tr.Status = StatusSkipped
-		tr.Err = "adapter not implemented"
-		return tr
-	}
-	fillResult(&tr, res, tool)
-	return tr
-}
-
-// runVulnTier runs vulnerability scanners against live web targets.
-func (e *Executor) runVulnTier(ctx context.Context, opts plan.Options, run *Run) {
-	if opts.NoVuln {
-		e.Log.Info("vuln", "--no-vuln: skipping vulnerability assessment")
-		return
-	}
-	var tools []string
-	for _, s := range run.Plan.Steps {
-		if s.Stage == plan.StageVuln {
-			tools = append(tools, s.Tool)
-		}
-	}
-	if len(tools) == 0 {
-		return
-	}
-	urls := webURLs(run.WebTargets)
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, e.MaxConcurrent)
-	var mu sync.Mutex
-	for _, name := range tools {
-		wg.Add(1)
-		go func(name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			tr, findings := e.execVulnTool(ctx, opts, name, urls)
-			mu.Lock()
-			run.Results = append(run.Results, tr)
-			run.AllFindings = append(run.AllFindings, findings...)
-			mu.Unlock()
-		}(name)
-	}
-	wg.Wait()
-}
-
-func (e *Executor) execVulnTool(ctx context.Context, opts plan.Options, name string, urls []string) (ToolResult, []finding.Finding) {
-	tr := ToolResult{Tool: name, Stage: string(plan.StageVuln), StartedAt: time.Now().UTC()}
-	tool := e.Reg.Get(name)
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return tr, nil
-	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return tr, nil
-	}
-
-	var res runner.Result
-	var findings []finding.Finding
-	switch name {
-	case "nuclei":
-		a := &adapter.NucleiAdapter{Intrusive: opts.Intrusive}
-		r, f, err := a.Run(ctx, e.Cmd, urls)
-		res, findings = r, f
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	case "nikto":
-		a := &adapter.NiktoAdapter{}
-		host := firstHost(urls)
-		r, f, err := a.Run(ctx, e.Cmd, host)
-		res, findings = r, f
-		if err != nil {
-			tr.Err = err.Error()
-		}
-	default:
-		tr.Status = StatusSkipped
-		return tr, nil
-	}
-	fillResult(&tr, res, tool)
-	return tr, findings
-}
-
-// ---------- intrusive tier ----------
-
-// runIntrusiveTier runs exploitation/credential tools. It is a no-op unless
-// --enable-intrusive was passed. Every planned intrusive step produces an
-// honest skipped row when its prerequisites (live web targets, eligible
-// services, credential wordlists) are absent, so the report accounts for all
-// planned steps.
-func (e *Executor) runIntrusiveTier(ctx context.Context, opts plan.Options, run *Run) {
-	if !opts.Intrusive {
-		return
-	}
-	tools := intrusiveTools(run.Plan)
-	if len(tools) == 0 {
-		return
-	}
-	e.Log.Warn("intrusive", "intrusive tools enabled: exploitation/credential tools will run against the target")
-
-	urls := webURLs(run.WebTargets)
-	users, passes := credentialLists(opts)
-	svcs := credentialServices(run.Inventory)
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, e.MaxConcurrent)
-	var mu sync.Mutex
-	for _, name := range tools {
-		switch name {
-		case "whatweb":
-			if len(urls) == 0 {
-				e.recordIntrusiveSkipped(run, name, "no live web targets")
-				continue
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				tr, tech := e.execWhatweb(ctx, urls)
-				mu.Lock()
-				run.Results = append(run.Results, tr)
-				mergeWebTech(run.WebTargets, tech)
-				mu.Unlock()
-			}()
-		case "sqlmap":
-			if len(urls) == 0 {
-				e.recordIntrusiveSkipped(run, name, "no live web targets")
-				continue
-			}
-			for _, u := range urls {
-				wg.Add(1)
-				go func(u string) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					tr, findings := e.execSqlmap(ctx, u)
-					mu.Lock()
-					run.Results = append(run.Results, tr)
-					run.AllFindings = append(run.AllFindings, findings...)
-					mu.Unlock()
-				}(u)
-			}
-		case "hydra", "medusa", "msfconsole":
-			if users == "" || passes == "" {
-				e.recordIntrusiveSkipped(run, name, "no credential wordlists available")
-				continue
-			}
-			eligible := []service.Service{}
-			for _, svc := range svcs {
-				if name == "msfconsole" && !service.ClassifySSH(svc) {
-					continue
-				}
-				eligible = append(eligible, svc)
-			}
-			if len(eligible) == 0 {
-				e.recordIntrusiveSkipped(run, name, "no eligible credential services discovered")
-				continue
-			}
-			for _, svc := range eligible {
-				wg.Add(1)
-				go func(name string, svc service.Service) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					tr, findings := e.execCredentialTool(ctx, name, svc, users, passes, run)
-					mu.Lock()
-					run.Results = append(run.Results, tr)
-					run.AllFindings = append(run.AllFindings, findings...)
-					mu.Unlock()
-				}(name, svc)
-			}
-		}
-	}
-	wg.Wait()
-}
-
-// intrusiveTools returns the intrusive tools present in a plan, in plan order.
-func intrusiveTools(p *plan.Plan) []string {
-	out := []string{}
+// tierSteps returns the planned steps for the given stages, in plan order.
+func tierSteps(p *plan.Plan, stages ...plan.Stage) []plan.Step {
 	if p == nil {
-		return out
+		return nil
 	}
+	wanted := map[plan.Stage]bool{}
+	for _, s := range stages {
+		wanted[s] = true
+	}
+	out := []plan.Step{}
 	for _, s := range p.Steps {
-		if s.Intrusive {
-			out = append(out, s.Tool)
+		if wanted[s.Stage] {
+			out = append(out, s)
 		}
 	}
 	return out
 }
 
-// recordIntrusiveSkipped records a skipped result for an intrusive step whose
-// prerequisites were not met.
-func (e *Executor) recordIntrusiveSkipped(run *Run, name, reason string) {
-	run.Results = append(run.Results, ToolResult{
-		Tool: name, Stage: string(plan.StageIntrusive), Status: StatusSkipped,
-		StartedAt: time.Now().UTC(), Err: reason,
-	})
+// eligibleServices returns the inventory services matching a definition's
+// Service classifiers (ssh/http/postgres for credential tools).
+func eligibleServices(inv *service.Inventory, def tool.Definition) []service.Service {
+	if inv == nil {
+		return nil
+	}
+	out := []service.Service{}
+	for _, s := range inv.Services {
+		for _, kind := range def.Services {
+			if fn, ok := tool.ServiceClassifiers[kind]; ok && fn(s) {
+				out = append(out, s)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // credentialLists resolves the username/password wordlists, preferring the
@@ -652,101 +538,19 @@ func credentialLists(opts plan.Options) (users, passes string) {
 	return users, passes
 }
 
-// credentialServices returns the services a credential tool may target: ssh,
-// postgres, and HTTP (basic auth).
-func credentialServices(inv *service.Inventory) []service.Service {
-	if inv == nil {
-		return nil
+// mergeSideEffects combines two side-effect sets.
+func mergeSideEffects(a, b tool.SideEffects) tool.SideEffects {
+	a.Services = append(a.Services, b.Services...)
+	a.Subdomains = append(a.Subdomains, b.Subdomains...)
+	a.WebTargets = append(a.WebTargets, b.WebTargets...)
+	a.Findings = append(a.Findings, b.Findings...)
+	if a.WebTech == nil {
+		a.WebTech = map[string][]string{}
 	}
-	out := []service.Service{}
-	for _, s := range inv.Services {
-		if service.ClassifySSH(s) || service.ClassifyPostgres(s) || service.ClassifyHTTP(s) {
-			out = append(out, s)
-		}
+	for k, v := range b.WebTech {
+		a.WebTech[k] = v
 	}
-	return out
-}
-
-func (e *Executor) execWhatweb(ctx context.Context, urls []string) (ToolResult, map[string][]string) {
-	tr := ToolResult{Tool: "whatweb", Stage: string(plan.StageIntrusive), StartedAt: time.Now().UTC()}
-	tool := e.Reg.Get("whatweb")
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return tr, nil
-	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return tr, nil
-	}
-	a := &adapter.WhatWebAdapter{}
-	res, tech, err := a.Run(ctx, e.Cmd, urls)
-	if err != nil {
-		tr.Err = err.Error()
-	}
-	fillResult(&tr, res, tool)
-	return tr, tech
-}
-
-func (e *Executor) execSqlmap(ctx context.Context, url string) (ToolResult, []finding.Finding) {
-	tr := ToolResult{Tool: "sqlmap", Stage: string(plan.StageIntrusive), StartedAt: time.Now().UTC()}
-	tool := e.Reg.Get("sqlmap")
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return tr, nil
-	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return tr, nil
-	}
-	a := &adapter.SQLMapAdapter{}
-	res, findings, err := a.Run(ctx, e.Cmd, url)
-	if err != nil {
-		tr.Err = err.Error()
-	}
-	fillResult(&tr, res, tool)
-	return tr, findings
-}
-
-func (e *Executor) execCredentialTool(ctx context.Context, name string, svc service.Service, users, passes string, run *Run) (ToolResult, []finding.Finding) {
-	tr := ToolResult{Tool: name, Stage: string(plan.StageIntrusive), StartedAt: time.Now().UTC()}
-	tool := e.Reg.Get(name)
-	if tool == nil || tool.Status() == registry.Missing {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool not installed"
-		return tr, nil
-	}
-	if tool.Status() == registry.Disabled {
-		tr.Status = StatusUnavailable
-		tr.Err = "tool present but incompatible"
-		return tr, nil
-	}
-	host := run.Inventory.Host
-	if host == "" {
-		host = run.Target
-	}
-	var res runner.Result
-	var findings []finding.Finding
-	var err error
-	switch name {
-	case "hydra":
-		a := &adapter.HydraAdapter{}
-		res, findings, err = a.Run(ctx, e.Cmd, users, passes, svc, host)
-	case "medusa":
-		a := &adapter.MedusaAdapter{}
-		res, findings, err = a.Run(ctx, e.Cmd, users, passes, svc, host)
-	case "msfconsole":
-		a := &adapter.MsfAdapter{}
-		res, findings, err = a.Run(ctx, e.Cmd, host, svc.Port, users, passes)
-	}
-	if err != nil {
-		tr.Err = err.Error()
-	}
-	fillResult(&tr, res, tool)
-	return tr, findings
+	return a
 }
 
 // mergeWebTech merges whatweb fingerprints into the run's web targets. URLs
@@ -772,27 +576,19 @@ func mergeWebTech(targets []service.WebTarget, tech map[string][]string) {
 	}
 }
 
-// ---------- helpers ----------
-
-func hasStep(p *plan.Plan, tool string) bool {
-	for _, s := range p.Steps {
-		if s.Tool == tool {
-			return true
+// uniqueSorted returns the input strings deduplicated and sorted.
+func uniqueSorted(in []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
 		}
+		seen[s] = true
+		out = append(out, s)
 	}
-	return false
-}
-
-func stageFor(name string) string {
-	switch name {
-	case "katana":
-		return string(plan.StageCrawl)
-	case "gobuster", "feroxbuster", "ffuf":
-		return string(plan.StageContent)
-	case "arjun", "paramspider":
-		return string(plan.StageParam)
-	}
-	return ""
+	sort.Strings(out)
+	return out
 }
 
 func webURLs(targets []service.WebTarget) []string {
@@ -801,18 +597,6 @@ func webURLs(targets []service.WebTarget) []string {
 		out = append(out, t.URL)
 	}
 	return out
-}
-
-func firstHost(urls []string) string {
-	if len(urls) == 0 {
-		return ""
-	}
-	for _, u := range urls {
-		if u != "" {
-			return u
-		}
-	}
-	return ""
 }
 
 // hasService reports whether a service with the same port/protocol/state is
@@ -824,6 +608,13 @@ func hasService(services []service.Service, s service.Service) bool {
 		}
 	}
 	return false
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func firstNonEmptyLine(s string) string {

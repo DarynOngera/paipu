@@ -10,27 +10,19 @@ import (
 	"securitypipeline/internal/finding"
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // MsfAdapter drives a scripted Metasploit Framework console session to run
 // the auxiliary/scanner/ssh/ssh_login module. msfconsole is intrusive and
-// must only run against targets the operator owns or is explicitly
-// authorized to test. The first run initializes the local msf database.
+// must only run against targets the operator owns or is explicitly authorized
+// to test. The first run initializes the local msf database.
 type MsfAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *MsfAdapter) Name() string { return "msfconsole" }
-
-// Available reports whether the binary is present.
-func (a *MsfAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("msfconsole")
-	return tt != nil && tt.Present()
-}
-
-// Args builds a scripted session: load the ssh_login scanner, point it at the
-// target with the wordlists, stop on the first success, then exit. The whole
-// script is a single argument to -x, so no shell is involved.
-func (a *MsfAdapter) Args(host string, port int, users, passes string) []string {
+// msfArgs builds a scripted session: load the ssh_login scanner, point it at
+// the target with the wordlists, stop on the first success, then exit. The
+// whole script is a single argument to -x, so no shell is involved.
+func msfArgs(host string, port int, users, passes string) []string {
 	script := "use auxiliary/scanner/ssh/ssh_login; " +
 		"set RHOSTS " + host + "; " +
 		"set RPORT " + fmt.Sprintf("%d", port) + "; " +
@@ -43,17 +35,31 @@ func (a *MsfAdapter) Args(host string, port int, users, passes string) []string 
 
 // Run attacks the SSH service and returns any confirmed logins as critical
 // findings.
-func (a *MsfAdapter) Run(ctx context.Context, r Runner, host string, port int, users, passes string) (runner.Result, []finding.Finding, error) {
-	args := append([]string{"msfconsole"}, a.Args(host, port, users, passes)...)
+func (a *MsfAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	args := append([]string{"msfconsole"}, msfArgs(req.Host, req.Service.Port, req.Wordlists.Users, req.Wordlists.Passwords)...)
 	res := r.Run(ctx, runner.Options{Timeout: 30 * time.Minute}, args...)
-	findings := parseMsfLogin(res.Stdout, host, port)
+	sfx := tool.SideEffects{Findings: parseMsfLogin(res.Stdout, req.Host, req.Service.Port)}
 	if res.NotFound {
-		return res, findings, ErrToolUnavailable
+		return res, sfx, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, findings, ErrToolTimedOut
+		return res, sfx, ErrToolTimedOut
 	}
-	return res, findings, nil
+	return res, sfx, nil
+}
+
+// MsfDefinition describes the msfconsole tool.
+func MsfDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "msfconsole",
+		Description: "Metasploit Framework credentialed login scan",
+		Spec: &registry.Tool{Name: "msfconsole", Binary: "msfconsole", Category: "intrusive",
+			Purpose: "Metasploit Framework credentialed login scan", Profiles: []string{registry.ProfileDeep},
+			Risk: "high", Intrusive: true, Timeout: 30 * time.Minute, VersionArgs: []string{"--version"}},
+		Stage: tool.StageIntrusive, Order: 4, Fanout: tool.FanoutPerService,
+		NeedsService: true, Intrusive: true, NeedsWordlists: true,
+		Services: []string{"ssh"}, Run: &MsfAdapter{},
+	}
 }
 
 // parseMsfLogin extracts confirmed logins from lines like:

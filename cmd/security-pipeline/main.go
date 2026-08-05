@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/executor"
+	"securitypipeline/internal/live"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
@@ -29,9 +31,11 @@ type options struct {
 	noVuln          bool
 	active          bool
 	enableIntrusive bool
+	iAmAuthorized   bool
 	wordlists       string
 	dryRun          bool
 	listTools       bool
+	live            bool
 }
 
 func main() {
@@ -44,11 +48,18 @@ func run() int {
 		return listTools()
 	}
 
+	if err := intrusiveGate(opts.enableIntrusive, opts.iAmAuthorized); err != nil {
+		logx.Error("cli", err.Error())
+		return 1
+	}
+
 	if opts.enableIntrusive {
 		logx.Warn("cli", "--enable-intrusive: exploitation/credential tools (whatweb, sqlmap, hydra, medusa, msfconsole) may be executed against the target")
 		if opts.profile != registry.ProfileDeep {
 			logx.Warn("cli", "--enable-intrusive requires --profile deep; intrusive tools will not run in this plan")
 		}
+	} else if opts.iAmAuthorized {
+		logx.Info("cli", "--i-am-authorized has no effect without --enable-intrusive")
 	}
 
 	if len(args) < 1 {
@@ -67,7 +78,7 @@ func run() int {
 		return 1
 	}
 
-	reg := registry.BuildDefault(context.Background())
+	reg := adapter.NewRegistry(context.Background())
 	if opts.dryRun {
 		return dryRun(tgt, opts, reg)
 	}
@@ -80,13 +91,20 @@ func run() int {
 	defer cancel()
 
 	e := executor.New(reg, logx.Default)
+	if opts.live {
+		header := fmt.Sprintf("— %s (%s)", tgt.Raw, opts.profile)
+		sink := live.New(os.Stderr, header)
+		defer sink.Finish()
+		e.Live = sink
+	}
 	pOpts := plan.Options{
-		Profile:   opts.profile,
-		NoWeb:     opts.noWeb,
-		NoVuln:    opts.noVuln,
-		Active:    opts.active,
-		Intrusive: opts.enableIntrusive,
-		Wordlists: parseWordlists(opts.wordlists),
+		Profile:    opts.profile,
+		NoWeb:      opts.noWeb,
+		NoVuln:     opts.noVuln,
+		Active:     opts.active,
+		Intrusive:  opts.enableIntrusive,
+		Authorized: opts.iAmAuthorized,
+		Wordlists:  parseWordlists(opts.wordlists),
 	}
 	run := e.Run(ctx, tgt, pOpts)
 	if ctx.Err() != nil {
@@ -163,10 +181,12 @@ func parseFlags(args []string) (options, []string) {
 	fs.BoolVar(&o.noWeb, "no-web", false, "skip web discovery stages")
 	fs.BoolVar(&o.noVuln, "no-vuln", false, "skip vulnerability assessment")
 	fs.BoolVar(&o.active, "active", false, "enable active but controlled tools (content discovery, parameter enumeration)")
-	fs.BoolVar(&o.enableIntrusive, "enable-intrusive", false, "enable exploitation/credential tools (deep profile only; authorized targets only)")
+	fs.BoolVar(&o.enableIntrusive, "enable-intrusive", false, "enable exploitation/credential tools (deep profile only; must be paired with --i-am-authorized)")
+	fs.BoolVar(&o.iAmAuthorized, "i-am-authorized", false, "assert explicit authorization to test the target (required with --enable-intrusive)")
 	fs.StringVar(&o.wordlists, "wordlists", "", "credential wordlists as users.txt,passwords.txt (default: small auto-discovered lists)")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "print the execution plan without running anything")
 	fs.BoolVar(&o.listTools, "list-tools", false, "list registered tools and their availability")
+	fs.BoolVar(&o.live, "live", false, "stream tool output and show a live status dashboard")
 	if err := fs.Parse(reorderArgs(args)); err != nil {
 		os.Exit(1)
 	}
@@ -174,6 +194,15 @@ func parseFlags(args []string) (options, []string) {
 		logx.SetLevel(logx.LevelDebug)
 	}
 	return o, fs.Args()
+}
+
+// intrusiveGate validates the authorization flags. --enable-intrusive must be
+// paired with --i-am-authorized; passing only one is a configuration error.
+func intrusiveGate(enable, authorized bool) error {
+	if enable && !authorized {
+		return fmt.Errorf("--enable-intrusive requires --i-am-authorized (assert explicit authorization to test the target); refusing to run intrusive tools")
+	}
+	return nil
 }
 
 // valueFlags are the flags that consume the following argument as their value.
@@ -233,7 +262,7 @@ func parseWordlists(v string) plan.Wordlists {
 }
 
 func listTools() int {
-	r := registry.BuildDefault(context.Background())
+	r := adapter.NewRegistry(context.Background())
 	fmt.Printf("%-14s %-10s %-12s %-6s %s\n", "TOOL", "STATE", "CATEGORY", "RISK", "VERSION")
 	fmt.Println("------------------------------------------------------------")
 	for _, t := range r.Tools() {
@@ -266,7 +295,7 @@ func dryRun(t *target.Target, o options, reg *registry.Registry) int {
 	fmt.Println()
 	fmt.Println("Execution plan:")
 	fmt.Println()
-	pl := plan.Build(reg, plan.Options{Profile: o.profile, NoWeb: o.noWeb, NoVuln: o.noVuln, Active: o.active, Intrusive: o.enableIntrusive, Wordlists: parseWordlists(o.wordlists)}, t)
+	pl := plan.Build(reg, adapter.Definitions(), plan.Options{Profile: o.profile, NoWeb: o.noWeb, NoVuln: o.noVuln, Active: o.active, Intrusive: o.enableIntrusive, Authorized: o.iAmAuthorized, Wordlists: parseWordlists(o.wordlists)}, t)
 	if len(pl.Steps) == 0 {
 		fmt.Println("(no tools planned for this target/profile combination)")
 	}
@@ -285,8 +314,11 @@ func dryRun(t *target.Target, o options, reg *registry.Registry) int {
 		if s.Intrusive {
 			state += " (intrusive)"
 		}
+		if s.AlwaysRun {
+			state += " (runs regardless of availability)"
+		}
 		fmt.Printf("[%d] %s (%s)\n", i+1, s.Tool, state)
-		fmt.Printf("    └── %s\n", s.Description())
+		fmt.Printf("    └── %s\n", s.Description)
 		if len(s.DependsOn) > 0 {
 			fmt.Printf("    └── depends on: %s\n", strings.Join(s.DependsOn, ", "))
 		}

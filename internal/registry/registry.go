@@ -4,7 +4,10 @@ package registry
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -116,11 +119,12 @@ func (r *Registry) ForProfile(p string) []*Tool {
 	return out
 }
 
-// Probe checks each registered tool binary via LookPath and attempts a
-// best-effort version probe. It never executes user-supplied input.
+// Probe checks each registered tool binary (on PATH plus conventional
+// per-user binary directories) and attempts a best-effort version probe. It
+// never executes user-supplied input.
 func (r *Registry) Probe(ctx context.Context) {
 	for _, t := range r.tools {
-		path, err := exec.LookPath(t.Binary)
+		path, err := lookPath(t.Binary)
 		if err != nil {
 			t.state = Missing
 			continue
@@ -135,12 +139,52 @@ func (r *Registry) Probe(ctx context.Context) {
 	}
 }
 
+// lookPath resolves a tool binary on PATH, falling back to conventional
+// per-user binary directories that are often missing from PATH when the
+// pipeline runs under sudo (root's PATH rarely includes the invoking user's
+// ~/.cargo/bin, ~/.local/bin or ~/go/bin).
+func lookPath(binary string) (string, error) {
+	if p, err := exec.LookPath(binary); err == nil {
+		return p, nil
+	}
+	for _, dir := range extraDirs() {
+		p := filepath.Join(dir, binary)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("not found on PATH or conventional directories: %s", binary)
+}
+
+// extraDirs returns conventional per-user binary directories worth probing in
+// addition to PATH.
+func extraDirs() []string {
+	homes := []string{}
+	if sudo := os.Getenv("SUDO_USER"); sudo != "" && sudo != "root" {
+		homes = append(homes, "/home/"+sudo)
+	}
+	if cur, err := os.UserHomeDir(); err == nil && cur != "" {
+		homes = append(homes, cur)
+	}
+	dirs := []string{"/usr/local/bin", "/usr/local/sbin"}
+	for _, h := range homes {
+		dirs = append(dirs,
+			filepath.Join(h, ".cargo", "bin"),
+			filepath.Join(h, ".local", "bin"),
+			filepath.Join(h, "go", "bin"),
+		)
+	}
+	return dirs
+}
+
 // probeVersion runs `<binary> <args>` with a short timeout and returns the
 // first output line and whether the probe succeeded cleanly. Combined output
 // is captured because several tools (nuclei, nikto, masscan) print their
-// version to stderr. The version banner is returned even when the probe exits
-// non-zero (e.g. `hydra -h` exits 255 while still printing its version), but
-// the clean-exit flag drives StrictIdentity.
+// version to stderr. A version banner is still accepted when the probe exits
+// non-zero if it looks like a version banner (e.g. `hydra -h` exits 255 while
+// printing "Hydra v9.5 ..."); output that clearly is not a version banner
+// (e.g. a crash like "ERROR: Required module not found: XML::Writer") is
+// treated as a failed probe. The clean-exit flag drives StrictIdentity.
 func probeVersion(ctx context.Context, path string, args []string) (string, bool) {
 	if len(args) == 0 {
 		return "", false
@@ -151,7 +195,21 @@ func probeVersion(ctx context.Context, path string, args []string) (string, bool
 	if len(out) == 0 {
 		return "", false
 	}
-	return firstLine(stripANSI(string(out))), err == nil
+	line := firstLine(stripANSI(string(out)))
+	if err != nil && !isVersionBanner(line) {
+		return "", false
+	}
+	return line, err == nil
+}
+
+// versionBannerPattern matches a version-like token such as "v9.5", "0.5.5"
+// or "3.6" in a probe banner.
+var versionBannerPattern = regexp.MustCompile(`(?i)\bv?\d+\.\d+`)
+
+// isVersionBanner reports whether a probe output line plausibly carries a
+// version rather than an error or usage message.
+func isVersionBanner(s string) bool {
+	return versionBannerPattern.MatchString(s) || strings.Contains(strings.ToLower(s), "version")
 }
 
 // ansiPattern matches ANSI escape sequences (colors, cursor moves) emitted by

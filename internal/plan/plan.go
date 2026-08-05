@@ -1,4 +1,7 @@
 // Package plan builds the deterministic execution plan for a target+profile.
+// All tool metadata (stage, ordering, dependency and prereq gates) lives in
+// the tool definitions; this package only applies the operator's options and
+// target shape to the catalog.
 package plan
 
 import (
@@ -6,27 +9,38 @@ import (
 
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/target"
+	"securitypipeline/internal/tool"
 )
 
-// Stage identifies the pipeline stage a step belongs to.
-type Stage string
+// Stage identifies the pipeline stage a step belongs to. It aliases tool.Stage
+// so callers keep using plan.Stage while the definitions remain the source of
+// truth.
+type Stage = tool.Stage
 
+// Stage constants mirror tool.Stage so existing plan.Stage references keep
+// compiling.
 const (
-	StageNetwork   Stage = "network"
-	StageProbe     Stage = "http-probe"
-	StageCrawl     Stage = "crawl"
-	StageContent   Stage = "content"
-	StageVuln      Stage = "vuln"
-	StageParam     Stage = "param"
-	StageIaC       Stage = "iac"
-	StageIntrusive Stage = "intrusive"
-	StageInventory Stage = "inventory"
+	StageNetwork   = tool.StageNetwork
+	StageProbe     = tool.StageProbe
+	StageCrawl     = tool.StageCrawl
+	StageContent   = tool.StageContent
+	StageVuln      = tool.StageVuln
+	StageParam     = tool.StageParam
+	StageIaC       = tool.StageIaC
+	StageIntrusive = tool.StageIntrusive
+	StageInventory = tool.StageInventory
 )
+
+// Wordlists are explicit credential wordlist paths (empty = auto-discovered
+// small defaults). Intrusive credential tools consume these.
+type Wordlists = tool.Wordlists
 
 // Step is one planned tool execution.
 type Step struct {
 	Tool         string
 	Stage        Stage
+	Description  string
+	Order        int
 	DependsOn    []string
 	NeedsHTTP    bool // requires HTTP services in the inventory
 	NeedsWeb     bool // requires confirmed live web targets
@@ -34,62 +48,18 @@ type Step struct {
 	Intrusive    bool // requires --enable-intrusive (exploitation/credential tools)
 	NeedsService bool // requires a credential-bearing service discovered at runtime
 	DomainOnly   bool // requires a hostname target (subdomain enumeration)
-}
-
-// Description returns a short purpose label for display.
-func (s Step) Description() string {
-	switch s.Tool {
-	case "nmap":
-		return "network discovery"
-	case "rustscan":
-		return "fast port scanning"
-	case "masscan":
-		return "high-speed port scanning"
-	case "subfinder", "amass":
-		return "subdomain enumeration"
-	case "httpx":
-		return "HTTP probing"
-	case "katana":
-		return "web crawling"
-	case "gobuster", "feroxbuster", "ffuf":
-		return "content discovery"
-	case "nuclei":
-		return "vulnerability detection"
-	case "nikto":
-		return "web vulnerability scanning"
-	case "arjun", "paramspider":
-		return "parameter discovery"
-	case "trivy":
-		return "container / filesystem scan"
-	case "checkov", "terrascan":
-		return "IaC misconfiguration scan"
-	case "whatweb":
-		return "web technology fingerprinting"
-	case "sqlmap":
-		return "SQL injection detection and exploitation"
-	case "hydra", "medusa":
-		return "online credential attack"
-	case "msfconsole":
-		return "Metasploit credentialed login scan"
-	}
-	return "assessment"
+	AlwaysRun    bool // runs regardless of tool availability (e.g. composite adapters)
 }
 
 // Options control plan construction.
 type Options struct {
-	Profile   string
-	NoWeb     bool
-	NoVuln    bool
-	Active    bool
-	Intrusive bool
-	Wordlists Wordlists
-}
-
-// Wordlists are explicit credential wordlist paths (empty = auto-discovered
-// small defaults). Intrusive credential tools consume these.
-type Wordlists struct {
-	Users     string
-	Passwords string
+	Profile    string
+	NoWeb      bool
+	NoVuln     bool
+	Active     bool
+	Intrusive  bool
+	Authorized bool // asserts explicit authorization; required for intrusive steps
+	Wordlists  Wordlists
 }
 
 // Plan is an ordered, deterministic list of steps plus its metadata.
@@ -99,86 +69,60 @@ type Plan struct {
 	Steps   []Step
 }
 
-// stepMeta describes a tool's placement in the DAG.
-type stepMeta struct {
-	stage        Stage
-	dependsOn    []string
-	needsHTTP    bool
-	needsWeb     bool
-	active       bool
-	intrusive    bool
-	needsService bool
-	domainOnly   bool
-	order        int
-}
-
-var stepTable = map[string]stepMeta{
-	"nmap":        {stage: StageNetwork, order: 0},
-	"rustscan":    {stage: StageNetwork, order: 1},
-	"masscan":     {stage: StageNetwork, order: 2},
-	"subfinder":   {stage: StageNetwork, order: 3, domainOnly: true},
-	"amass":       {stage: StageNetwork, order: 4, domainOnly: true},
-	"httpx":       {stage: StageProbe, order: 0, dependsOn: []string{"nmap"}, needsHTTP: true},
-	"katana":      {stage: StageCrawl, order: 0, dependsOn: []string{"httpx"}, needsWeb: true},
-	"gobuster":    {stage: StageContent, order: 0, dependsOn: []string{"httpx"}, needsWeb: true, active: true},
-	"feroxbuster": {stage: StageContent, order: 1, dependsOn: []string{"httpx"}, needsWeb: true, active: true},
-	"ffuf":        {stage: StageContent, order: 2, dependsOn: []string{"httpx"}, needsWeb: true, active: true},
-	"nuclei":      {stage: StageVuln, order: 0, dependsOn: []string{"httpx"}, needsWeb: true},
-	"nikto":       {stage: StageVuln, order: 1, dependsOn: []string{"httpx"}, needsWeb: true},
-	"arjun":       {stage: StageParam, order: 0, dependsOn: []string{"httpx"}, needsWeb: true, active: true},
-	"paramspider": {stage: StageParam, order: 1, dependsOn: []string{"httpx"}, needsWeb: true, active: true},
-	"trivy":       {stage: StageIaC, order: 0},
-	"checkov":     {stage: StageIaC, order: 1},
-	"terrascan":   {stage: StageIaC, order: 2},
-	"whatweb":     {stage: StageIntrusive, order: 0, dependsOn: []string{"httpx"}, needsWeb: true, intrusive: true},
-	"sqlmap":      {stage: StageIntrusive, order: 1, dependsOn: []string{"httpx"}, needsWeb: true, intrusive: true},
-	"hydra":       {stage: StageIntrusive, order: 2, needsService: true, intrusive: true},
-	"medusa":      {stage: StageIntrusive, order: 3, needsService: true, intrusive: true},
-	"msfconsole":  {stage: StageIntrusive, order: 4, needsService: true, intrusive: true},
-}
-
 // Build constructs the deterministic plan for the given profile/options/target.
-func Build(reg *registry.Registry, opts Options, t *target.Target) *Plan {
+// defs is the tool catalog (adapter.Definitions()); tools not registered in reg
+// are skipped.
+func Build(reg *registry.Registry, defs []tool.Definition, opts Options, t *target.Target) *Plan {
+	idx := tool.Index(defs)
 	domainTarget := t.Kind == target.Hostname || t.Kind == target.URL
 	localTarget := t.Host == "127.0.0.1" || t.Host == "::1" || t.Host == "localhost"
 
 	steps := []Step{}
-	for _, tool := range reg.ForProfile(opts.Profile) {
-		meta, ok := stepTable[tool.Name]
+	for _, tt := range reg.ForProfile(opts.Profile) {
+		def, ok := idx[tt.Name]
 		if !ok {
 			continue
 		}
-		if meta.active && !opts.Active {
+		if def.Active && !opts.Active {
 			continue
 		}
-		if meta.intrusive && (!opts.Intrusive || opts.Profile != registry.ProfileDeep) {
+		if def.Intrusive && (!opts.Intrusive || !opts.Authorized || opts.Profile != registry.ProfileDeep) {
 			continue
 		}
-		if meta.domainOnly && !domainTarget {
+		if def.DomainOnly && !domainTarget {
 			continue
 		}
-		if meta.stage == StageIaC && !(localTarget && opts.Profile == registry.ProfileDeep) {
+		if def.LocalOnly && !(localTarget && opts.Profile == registry.ProfileDeep) {
 			continue
 		}
 		steps = append(steps, Step{
-			Tool:         tool.Name,
-			Stage:        meta.stage,
-			DependsOn:    meta.dependsOn,
-			NeedsHTTP:    meta.needsHTTP,
-			NeedsWeb:     meta.needsWeb,
-			Active:       meta.active,
-			Intrusive:    meta.intrusive,
-			NeedsService: meta.needsService,
-			DomainOnly:   meta.domainOnly,
+			Tool:         tt.Name,
+			Stage:        def.Stage,
+			Description:  def.Description,
+			Order:        def.Order,
+			DependsOn:    def.DependsOn,
+			NeedsHTTP:    def.NeedsHTTP,
+			NeedsWeb:     def.NeedsWeb,
+			Active:       def.Active,
+			Intrusive:    def.Intrusive,
+			NeedsService: def.NeedsService,
+			DomainOnly:   def.DomainOnly,
+			AlwaysRun:    def.RunAlways,
 		})
 	}
 
-	// Stable ordering by stage tier then catalog order.
+	// Stable ordering by stage tier, definition order, then stage and name.
 	sort.SliceStable(steps, func(i, j int) bool {
 		if tier(steps[i].Stage) != tier(steps[j].Stage) {
 			return tier(steps[i].Stage) < tier(steps[j].Stage)
 		}
-		return stepTable[steps[i].Tool].order < stepTable[steps[j].Tool].order
+		if steps[i].Order != steps[j].Order {
+			return steps[i].Order < steps[j].Order
+		}
+		if steps[i].Stage != steps[j].Stage {
+			return steps[i].Stage < steps[j].Stage
+		}
+		return steps[i].Tool < steps[j].Tool
 	})
 
 	return &Plan{Profile: opts.Profile, Target: t.Raw, Steps: steps}

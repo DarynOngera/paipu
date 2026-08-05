@@ -8,42 +8,47 @@ import (
 
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // KatanaAdapter crawls web targets with katana.
 type KatanaAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *KatanaAdapter) Name() string { return "katana" }
-
-// Available reports whether the binary is present.
-func (a *KatanaAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("katana")
-	return tt != nil && tt.Present()
-}
-
-// Args builds the crawl command. With -silent, katana prints only discovered
-// URLs to stdout.
-func (a *KatanaAdapter) Args(urls []string) []string {
+// katanaArgs builds the crawl command. With -silent, katana prints only
+// discovered URLs to stdout.
+func katanaArgs(urls []string) []string {
 	args := []string{"-silent", "-jc"}
 	return append(args, urls...)
 }
 
-// Run crawls the given URLs and returns the discovered URLs.
-func (a *KatanaAdapter) Run(ctx context.Context, r Runner, urls []string) (runner.Result, []string, error) {
-	if len(urls) == 0 {
-		return runner.Result{}, nil, nil
+// Run crawls the given URLs. Discovered URLs are not consumed downstream, so
+// no side effects are returned.
+func (a *KatanaAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if len(req.URLs) == 0 {
+		return runner.Result{}, tool.SideEffects{}, nil
 	}
-	args := append([]string{"katana"}, a.Args(urls)...)
+	args := append([]string{"katana"}, katanaArgs(req.URLs)...)
 	res := r.Run(ctx, runner.Options{Timeout: 20 * time.Minute}, args...)
-	discovered := parseKatana(res.Stdout)
 	if res.NotFound {
-		return res, discovered, ErrToolUnavailable
+		return res, tool.SideEffects{}, ErrToolUnavailable
 	}
 	if res.TimedOut {
-		return res, discovered, ErrToolTimedOut
+		return res, tool.SideEffects{}, ErrToolTimedOut
 	}
-	return res, discovered, nil
+	return res, tool.SideEffects{}, nil
+}
+
+// KatanaDefinition describes the katana tool.
+func KatanaDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "katana",
+		Description: "web crawling",
+		Spec: &registry.Tool{Name: "katana", Binary: "katana", Category: "http",
+			Purpose: "web crawling", Profiles: []string{registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "low", Timeout: 20 * time.Minute, VersionArgs: []string{"-version"}},
+		Stage: tool.StageCrawl, Order: 0, Fanout: tool.FanoutURLsBatch, NeedsWeb: true,
+		DependsOn: []string{"httpx"}, Run: &KatanaAdapter{},
+	}
 }
 
 // parseKatana extracts one URL per line from -silent output.

@@ -1,9 +1,10 @@
-// Package adapter implements one adapter per security tool. Each adapter owns
-// its argument construction and output parsing; there is no generic tool API.
+// Package adapter implements one adapter per security tool. Every adapter
+// implements the tool.ToolRunner interface (Run(ctx, runner.Command,
+// tool.Request)) and contributes its tool.Definition to the catalog in
+// catalog.go, so planning and execution stay fully driven by the tool package.
 package adapter
 
 import (
-	"context"
 	"errors"
 
 	"securitypipeline/internal/runner"
@@ -15,8 +16,10 @@ var ErrToolUnavailable = errors.New("tool unavailable")
 // ErrToolTimedOut is returned when a tool exceeded its execution budget.
 var ErrToolTimedOut = errors.New("tool timed out")
 
-// Runner executes argv arrays. runner.Run is the production implementation;
-// tests may substitute a fake to keep pipeline tests hermetic.
-type Runner interface {
-	Run(ctx context.Context, opts runner.Options, argv ...string) runner.Result
-}
+// ErrWordlistUnavailable is returned when a tool needs a wordlist file that is
+// not present on the local machine.
+var ErrWordlistUnavailable = errors.New("no wordlist available")
+
+// Runner is the command-execution interface passed to adapters; it is an
+// alias of runner.Command.
+type Runner = runner.Command

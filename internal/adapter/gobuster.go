@@ -9,6 +9,7 @@ import (
 
 	"securitypipeline/internal/registry"
 	"securitypipeline/internal/runner"
+	"securitypipeline/internal/tool"
 )
 
 // Known wordlists, checked in order, for content discovery tools.
@@ -32,38 +33,48 @@ func FindWordlist() string {
 // GobusterAdapter performs directory/file content discovery with gobuster.
 type GobusterAdapter struct{}
 
-// Name returns the registry tool name.
-func (a *GobusterAdapter) Name() string { return "gobuster" }
-
-// Available reports whether the binary is present.
-func (a *GobusterAdapter) Available(reg *registry.Registry) bool {
-	tt := reg.Get("gobuster")
-	return tt != nil && tt.Present()
+// gobusterArgs builds the content-discovery command for a single base URL.
+func gobusterArgs(baseURL, wordlist string) []string {
+	return []string{"dir", "-u", baseURL, "-w", wordlist, "-q", "-k"}
 }
 
-// Args builds the content-discovery command for a single base URL.
-func (a *GobusterAdapter) Args(baseURL, wordlist string) []string {
-	return []string{"dir", "-u", baseURL, "-w", wordlist, "-q", "-k"}
+// Run performs content discovery against a single base URL.
+func (a *GobusterAdapter) Run(ctx context.Context, r runner.Command, req tool.Request) (runner.Result, tool.SideEffects, error) {
+	if req.URL == "" {
+		return runner.Result{}, tool.SideEffects{}, nil
+	}
+	wordlist := FindWordlist()
+	if wordlist == "" {
+		return runner.Result{}, tool.SideEffects{}, ErrWordlistUnavailable
+	}
+	args := append([]string{"gobuster"}, gobusterArgs(req.URL, wordlist)...)
+	res := r.Run(ctx, runner.Options{Timeout: 15 * time.Minute}, args...)
+	if res.NotFound {
+		return res, tool.SideEffects{}, ErrToolUnavailable
+	}
+	if res.TimedOut {
+		return res, tool.SideEffects{}, ErrToolTimedOut
+	}
+	return res, tool.SideEffects{}, nil
+}
+
+// GobusterDefinition describes the gobuster tool.
+func GobusterDefinition() tool.Definition {
+	return tool.Definition{
+		Name:        "gobuster",
+		Description: "directory/file content discovery",
+		Spec: &registry.Tool{Name: "gobuster", Binary: "gobuster", Category: "http",
+			Purpose: "directory/file content discovery", Profiles: []string{registry.ProfileStandard, registry.ProfileDeep},
+			Risk: "medium", Active: true, Timeout: 15 * time.Minute, VersionArgs: []string{"version"}},
+		Stage: tool.StageContent, Order: 0, Fanout: tool.FanoutPerURL, NeedsWeb: true, Active: true,
+		NeedsWordlist: true, DependsOn: []string{"httpx"}, Run: &GobusterAdapter{},
+	}
 }
 
 type DiscoveredPath struct {
 	Path   string `json:"path"`
 	Status int    `json:"status"`
 	Size   int    `json:"size,omitempty"`
-}
-
-// Run performs content discovery against baseURL.
-func (a *GobusterAdapter) Run(ctx context.Context, r Runner, baseURL, wordlist string) (runner.Result, []DiscoveredPath, error) {
-	args := append([]string{"gobuster"}, a.Args(baseURL, wordlist)...)
-	res := r.Run(ctx, runner.Options{Timeout: 15 * time.Minute}, args...)
-	paths := parseGobuster(res.Stdout)
-	if res.NotFound {
-		return res, paths, ErrToolUnavailable
-	}
-	if res.TimedOut {
-		return res, paths, ErrToolTimedOut
-	}
-	return res, paths, nil
 }
 
 // parseGobuster parses lines like:
