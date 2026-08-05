@@ -29,6 +29,10 @@ make install    # copies to /usr/local/bin/security-pipeline
 
 ## Usage
 
+> Full operator playbook — smoke-test setups, splitting scans across
+> profiles/tiers, fan-out behavior, and the intrusive workflow — is in
+> [docs/USAGE.md](docs/USAGE.md). The sections below are the reference.
+
 ```sh
 security-pipeline <target> --profile <quick|standard|deep>
 ```
@@ -87,6 +91,7 @@ Subdomain tools (subfinder, amass) only run for hostname/URL targets. Web/vuln s
 | `--i-am-authorized`   | Required alongside `--enable-intrusive`; asserts you have explicit authorization to test the target |
 | `--wordlists`         | Credential wordlists as `users.txt,passwords.txt` (default: small built-in lists, see [below](#intrusive-mode)) |
 | `--json` / `--html`   | Also emit `reports/report.json` / `reports/report.html`                 |
+| `--live`              | Stream tool output in real time and show a live status dashboard (falls back to prefixed line streaming when stderr is not a terminal) |
 | `--dry-run`           | Print the execution plan, run nothing                                   |
 | `--list-tools`        | List registered tools with availability and versions                    |
 | `--verbose`           | Debug logging                                                           |
@@ -191,7 +196,7 @@ Key fields:
 - **`RunAlways`** — bypasses the availability gate so the runner itself decides (used by the composite httpx adapter, which probes with ProjectDiscovery httpx and falls back to the Python client).
 - **`BuildInventory`** — optional; turns a tool's stdout into the base inventory (nmap seeds the `inventory.json` this way).
 
-**Not implemented yet?** Add the definition with a `nil` `Run` to `internal/adapter/stubs.go` instead. It still shows up in `--list-tools`/`--dry-run` and the executor records an honest `skipped: not implemented` row. Write the adapter later and move the definition into its own file.
+**Not implemented yet?** Keep the definition registered with a `nil` `Run` — it still shows up in `--list-tools`/`--dry-run` and the executor records an honest `skipped: not implemented` row. Write the adapter in its own file and set `Run` when ready.
 
 ## Testing
 
@@ -206,6 +211,7 @@ Tests are hermetic: adapters and the executor run against a fake command runner,
 - Tools you haven't installed are reported `unavailable`; the pipeline simply skips them.
 - Some tools need privileges (e.g. masscan requires root/CAP_NET_RAW) and will report `failed` otherwise.
 - If `httpx` on your system is the Python HTTP client rather than ProjectDiscovery's binary, the pipeline falls back to a Python-based prober.
-- Deep IaC/container tools (trivy, checkov, terrascan) are registered but have no adapters yet; they report `skipped`.
+- Deep IaC/container tools (trivy, checkov, terrascan) run only against local targets (`localhost`) in the deep profile and scan the pipeline's working directory.
+- Tool binaries installed under per-user directories (`~/.cargo/bin`, `~/.local/bin`, `~/go/bin`) are discovered even when the pipeline runs under `sudo`.
 - Intrusive credential tools need wordlists; they report `skipped` when none can be found.
 - hydra/medusa HTTP credential checks use the `http-get` module, which treats *any* non-challenging HTTP response as a login success. Against an HTTP service that does not require authentication (no `401` challenge), the first password tried will be reported as a "valid credential" even though no credentials exist. Review HTTP credential findings against the raw evidence: if several different passwords all "succeed" on the same service, the service is unauthenticated rather than compromised. SSH/Postgres findings are not affected.

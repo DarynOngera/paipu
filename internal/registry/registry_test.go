@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -138,6 +139,50 @@ exit 1`)
 	}
 	if nikto.Version() != "" {
 		t.Fatalf("nikto version = %q, want empty", nikto.Version())
+	}
+}
+
+func TestLookPathExtraDirs(t *testing.T) {
+	// A binary that only exists under a per-user directory (not on PATH) must
+	// still be found so root/sudo runs can reach the invoking user's tools.
+	const name = "tool-extra-dirs-test-xyz"
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".cargo", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tool := filepath.Join(binDir, name)
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write tool: %v", err)
+	}
+
+	// Point the current user's home at the temp dir so extraDirs derives the
+	// right .cargo/bin location; the tool name is unique so it is not on PATH.
+	t.Setenv("HOME", home)
+	t.Setenv("SUDO_USER", "")
+
+	if _, err := exec.LookPath(name); err == nil {
+		t.Fatalf("%q unexpectedly on PATH; test cannot verify extra dirs", name)
+	}
+
+	found := false
+	for _, d := range extraDirs() {
+		if d == binDir {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("extraDirs missing %s: %v", binDir, extraDirs())
+	}
+
+	if p, err := lookPath(name); err != nil || p != tool {
+		t.Fatalf("lookPath = (%q, %v), want (%q, nil)", p, err, tool)
+	}
+}
+
+func TestLookPathMissing(t *testing.T) {
+	if _, err := lookPath("definitely-not-a-real-binary-xyz"); err == nil {
+		t.Fatal("lookPath = nil error for missing binary")
 	}
 }
 

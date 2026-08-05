@@ -11,6 +11,7 @@ import (
 
 	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/executor"
+	"securitypipeline/internal/live"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
@@ -34,6 +35,7 @@ type options struct {
 	wordlists       string
 	dryRun          bool
 	listTools       bool
+	live            bool
 }
 
 func main() {
@@ -89,6 +91,12 @@ func run() int {
 	defer cancel()
 
 	e := executor.New(reg, logx.Default)
+	if opts.live {
+		header := fmt.Sprintf("— %s (%s)", tgt.Raw, opts.profile)
+		sink := live.New(os.Stderr, header)
+		defer sink.Finish()
+		e.Live = sink
+	}
 	pOpts := plan.Options{
 		Profile:    opts.profile,
 		NoWeb:      opts.noWeb,
@@ -178,6 +186,7 @@ func parseFlags(args []string) (options, []string) {
 	fs.StringVar(&o.wordlists, "wordlists", "", "credential wordlists as users.txt,passwords.txt (default: small auto-discovered lists)")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "print the execution plan without running anything")
 	fs.BoolVar(&o.listTools, "list-tools", false, "list registered tools and their availability")
+	fs.BoolVar(&o.live, "live", false, "stream tool output and show a live status dashboard")
 	if err := fs.Parse(reorderArgs(args)); err != nil {
 		os.Exit(1)
 	}

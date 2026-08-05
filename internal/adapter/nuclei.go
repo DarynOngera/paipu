@@ -17,10 +17,11 @@ import (
 type NucleiAdapter struct{}
 
 // nucleiArgs builds the scan command. -jsonl produces one JSON object per
-// finding. -duc disables the template update check so scans run offline and
-// bounded. Intrusive mode adds `intrusive`-tagged templates.
+// finding on stdout (no -o, so no stray output file is created). -duc disables
+// the template update check so scans run offline and bounded. Intrusive mode
+// adds `intrusive`-tagged templates.
 func nucleiArgs(urls []string, intrusive bool) []string {
-	args := []string{"-silent", "-jsonl", "-no-color", "-duc", "-stats", "-o", "-"}
+	args := []string{"-silent", "-jsonl", "-no-color", "-duc", "-stats"}
 	if intrusive {
 		args = append(args, "-tags", "intrusive")
 	}
