@@ -4,7 +4,10 @@ package registry
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -116,11 +119,12 @@ func (r *Registry) ForProfile(p string) []*Tool {
 	return out
 }
 
-// Probe checks each registered tool binary via LookPath and attempts a
-// best-effort version probe. It never executes user-supplied input.
+// Probe checks each registered tool binary (on PATH plus conventional
+// per-user binary directories) and attempts a best-effort version probe. It
+// never executes user-supplied input.
 func (r *Registry) Probe(ctx context.Context) {
 	for _, t := range r.tools {
-		path, err := exec.LookPath(t.Binary)
+		path, err := lookPath(t.Binary)
 		if err != nil {
 			t.state = Missing
 			continue
@@ -133,6 +137,44 @@ func (r *Registry) Probe(ctx context.Context) {
 			t.note = "binary present but version probe failed (possibly a different tool with the same name)"
 		}
 	}
+}
+
+// lookPath resolves a tool binary on PATH, falling back to conventional
+// per-user binary directories that are often missing from PATH when the
+// pipeline runs under sudo (root's PATH rarely includes the invoking user's
+// ~/.cargo/bin, ~/.local/bin or ~/go/bin).
+func lookPath(binary string) (string, error) {
+	if p, err := exec.LookPath(binary); err == nil {
+		return p, nil
+	}
+	for _, dir := range extraDirs() {
+		p := filepath.Join(dir, binary)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("not found on PATH or conventional directories: %s", binary)
+}
+
+// extraDirs returns conventional per-user binary directories worth probing in
+// addition to PATH.
+func extraDirs() []string {
+	homes := []string{}
+	if sudo := os.Getenv("SUDO_USER"); sudo != "" && sudo != "root" {
+		homes = append(homes, "/home/"+sudo)
+	}
+	if cur, err := os.UserHomeDir(); err == nil && cur != "" {
+		homes = append(homes, cur)
+	}
+	dirs := []string{"/usr/local/bin", "/usr/local/sbin"}
+	for _, h := range homes {
+		dirs = append(dirs,
+			filepath.Join(h, ".cargo", "bin"),
+			filepath.Join(h, ".local", "bin"),
+			filepath.Join(h, "go", "bin"),
+		)
+	}
+	return dirs
 }
 
 // probeVersion runs `<binary> <args>` with a short timeout and returns the

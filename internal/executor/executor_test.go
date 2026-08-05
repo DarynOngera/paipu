@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"securitypipeline/internal/adapter"
+	"securitypipeline/internal/live"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
@@ -21,16 +24,25 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(ctx context.Context, opts runner.Options, argv ...string) runner.Result {
 	name := argv[0]
+	var res runner.Result
 	if f.notFound[name] {
-		return runner.Result{Command: argv, NotFound: true}
+		res = runner.Result{Command: argv, NotFound: true}
+	} else if fn, ok := f.mu[name]; ok {
+		res = fn(argv)
+	} else if f.defaultR != nil {
+		res = f.defaultR(argv)
+	} else {
+		res = runner.Result{Command: argv, ExitCode: 0}
 	}
-	if fn, ok := f.mu[name]; ok {
-		return fn(argv)
+	// Mirror the real runner's streaming: when a live sink is attached, feed
+	// the produced output into the stream writer.
+	if opts.Stdout != nil {
+		_, _ = opts.Stdout.Write([]byte(res.Stdout))
 	}
-	if f.defaultR != nil {
-		return f.defaultR(argv)
+	if opts.Stderr != nil {
+		_, _ = opts.Stderr.Write([]byte(res.Stderr))
 	}
-	return runner.Result{Command: argv, ExitCode: 0}
+	return res
 }
 
 func okResult(argv []string, stdout string) runner.Result {
@@ -355,5 +367,34 @@ func TestPipelineStderrFailureClassified(t *testing.T) {
 	}
 	if got := run.findResult("nikto"); got.Err == "" {
 		t.Fatal("nikto error should carry the stderr line")
+	}
+}
+
+func TestPipelineLiveStreamsAndStatuses(t *testing.T) {
+	fr := &fakeRunner{
+		mu: map[string]func(argv []string) runner.Result{
+			"nmap": func(a []string) runner.Result {
+				return okResult(a, "Nmap scan report for 127.0.0.1\nHost is up\n")
+			},
+		},
+	}
+	e, _ := newExecutor(t, fr)
+	var buf bytes.Buffer
+	sink := live.New(&buf, "test target")
+	e.Live = sink
+	run := e.Run(context.Background(), parseTgt(t, "127.0.0.1"), plan.Options{Profile: registry.ProfileQuick})
+	sink.Finish()
+
+	if got := sink.State("nmap"); got != live.StateOK {
+		t.Fatalf("nmap state = %q, want %q", got, live.StateOK)
+	}
+	out := buf.String()
+	for _, want := range []string{"[nmap] Nmap scan report for 127.0.0.1", "[nmap] Host is up"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing streamed line %q in %q", want, out)
+		}
+	}
+	if run == nil || len(run.Results) == 0 {
+		t.Fatal("expected results")
 	}
 }

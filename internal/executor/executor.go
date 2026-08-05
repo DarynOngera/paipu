@@ -15,6 +15,7 @@ import (
 
 	"securitypipeline/internal/adapter"
 	"securitypipeline/internal/finding"
+	"securitypipeline/internal/live"
 	"securitypipeline/internal/logx"
 	"securitypipeline/internal/plan"
 	"securitypipeline/internal/registry"
@@ -64,6 +65,9 @@ type Executor struct {
 	Log           *logx.Logger
 	Cmd           CommandRunner
 	MaxConcurrent int
+	// Live, when non-nil, receives status updates and streamed tool output
+	// for the real-time dashboard. Tests leave it nil.
+	Live *live.Sink
 	// Defs overrides the tool catalog. When nil, the built-in adapter catalog
 	// is used. Tests inject custom definitions here to exercise adding new
 	// tools without touching the catalog.
@@ -140,27 +144,33 @@ func (e *Executor) Run(ctx context.Context, t *target.Target, opts plan.Options)
 	}()
 
 	if opts.Intrusive && opts.Authorized {
-		e.Log.Warn("intrusive", "intrusive tools enabled: exploitation/credential tools will run against the target")
+		e.warn("intrusive", "intrusive tools enabled: exploitation/credential tools will run against the target")
 	}
 
 	idx := tool.Index(defs)
+
+	if e.Live != nil {
+		for _, s := range run.Plan.Steps {
+			e.Live.AddTool(s.Tool, string(s.Stage))
+		}
+	}
 
 	e.runTier(ctx, run, t, opts, idx, plan.StageNetwork)
 	e.runTier(ctx, run, t, opts, idx, plan.StageIaC)
 
 	switch {
 	case opts.NoWeb:
-		e.Log.Info("http", "--no-web: skipping HTTP probing")
+		e.log("http", "--no-web: skipping HTTP probing")
 	case len(run.Inventory.HTTPEndpoints()) == 0:
-		e.Log.Info("http", "no HTTP services discovered; skipping web stages")
+		e.log("http", "no HTTP services discovered; skipping web stages")
 	default:
 		e.runTier(ctx, run, t, opts, idx, plan.StageProbe)
 		if len(run.WebTargets) == 0 {
-			e.Log.Info("http", "no live web targets; skipping crawl/content/vuln stages")
+			e.log("http", "no live web targets; skipping crawl/content/vuln stages")
 		} else {
 			e.runTier(ctx, run, t, opts, idx, plan.StageCrawl, plan.StageContent, plan.StageParam)
 			if opts.NoVuln {
-				e.Log.Info("vuln", "--no-vuln: skipping vulnerability assessment")
+				e.log("vuln", "--no-vuln: skipping vulnerability assessment")
 			} else {
 				e.runTier(ctx, run, t, opts, idx, plan.StageVuln)
 			}
@@ -168,6 +178,62 @@ func (e *Executor) Run(ctx context.Context, t *target.Target, opts plan.Options)
 	}
 	e.runTier(ctx, run, t, opts, idx, plan.StageIntrusive)
 	return run
+}
+
+// LiveStatus forwards a dashboard status update when live mode is active.
+func (e *Executor) LiveStatus(tool, state, detail string) {
+	if e.Live != nil {
+		e.Live.Status(tool, state, detail)
+	}
+}
+
+// liveStatusFromResults marks a tool row finished based on its first result.
+func (e *Executor) liveStatusFromResults(tool string, results []ToolResult) {
+	if e.Live == nil || len(results) == 0 {
+		return
+	}
+	tr := results[0]
+	detail := tr.Duration.Round(time.Second).String()
+	if tr.Err != "" {
+		detail = tr.Err
+	}
+	e.Live.Status(tool, mapLiveStatus(tr.Status), detail)
+}
+
+func mapLiveStatus(s Status) string {
+	switch s {
+	case StatusSuccess:
+		return live.StateOK
+	case StatusFailed:
+		return live.StateFailed
+	case StatusTimedOut:
+		return live.StateTimedOut
+	case StatusUnavailable:
+		return live.StateUnavailable
+	case StatusSkipped:
+		return live.StateSkipped
+	}
+	return live.StateFailed
+}
+
+// log routes a stage message to the live pane when active, otherwise to the
+// configured logger at info level.
+func (e *Executor) log(stage, msg string) {
+	if e.Live != nil {
+		e.Live.Line(stage, msg)
+		return
+	}
+	e.Log.Info(stage, msg)
+}
+
+// warn routes a warning to the live pane when active, otherwise to the
+// configured logger at warn level.
+func (e *Executor) warn(stage, msg string) {
+	if e.Live != nil {
+		e.Live.Line(stage, msg)
+		return
+	}
+	e.Log.Warn(stage, msg)
 }
 
 // runTier executes every planned step whose stage is in stages, with bounded
@@ -191,8 +257,10 @@ func (e *Executor) runTier(ctx context.Context, run *Run, t *target.Target, opts
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			e.Log.Info(string(def.Stage), fmt.Sprintf("starting %s", def.Name))
+			e.LiveStatus(def.Name, live.StateRunning, "")
+			e.log(string(def.Stage), fmt.Sprintf("starting %s", def.Name))
 			results, sfx := e.execStep(ctx, run, t, opts, def)
+			e.liveStatusFromResults(def.Name, results)
 			mu.Lock()
 			defer mu.Unlock()
 			for i := range results {
@@ -218,7 +286,7 @@ func (e *Executor) runTier(ctx context.Context, run *Run, t *target.Target, opts
 			if err == nil && inv != nil {
 				run.Inventory = inv
 			} else {
-				e.Log.Warn("network", "nmap output did not parse: "+errText(err))
+				e.warn("network", "nmap output did not parse: "+errText(err))
 			}
 		}
 	}
@@ -231,9 +299,9 @@ func (e *Executor) runTier(ctx context.Context, run *Run, t *target.Target, opts
 
 	for _, s := range stages {
 		if s == plan.StageNetwork {
-			e.Log.Info("network", fmt.Sprintf("discovered %d services (%d http)", len(run.Inventory.Services), len(run.Inventory.HTTP())))
+			e.log("network", fmt.Sprintf("discovered %d services (%d http)", len(run.Inventory.Services), len(run.Inventory.HTTP())))
 			if len(run.Subdomains) > 0 {
-				e.Log.Info("network", fmt.Sprintf("discovered %d subdomains", len(run.Subdomains)))
+				e.log("network", fmt.Sprintf("discovered %d subdomains", len(run.Subdomains)))
 			}
 		}
 	}
@@ -335,15 +403,37 @@ func (e *Executor) execStep(ctx context.Context, run *Run, t *target.Target, opt
 }
 
 // execUnit runs one fan-out unit of a tool and returns its result plus side
-// effects.
+// effects. When live mode is active, the tool's stdout/stderr stream into the
+// dashboard as they are produced.
 func (e *Executor) execUnit(ctx context.Context, def tool.Definition, rt *registry.Tool, req tool.Request) (ToolResult, tool.SideEffects) {
+	cmd := e.Cmd
+	if e.Live != nil {
+		cmd = &liveRunner{inner: cmd, sink: e.Live, tool: def.Name}
+	}
 	tr := ToolResult{Tool: def.Name, Stage: string(def.Stage), StartedAt: time.Now().UTC()}
-	res, sfx, err := def.Run.Run(ctx, e.Cmd, req)
+	res, sfx, err := def.Run.Run(ctx, cmd, req)
 	fillResult(&tr, res, rt)
 	if err != nil && tr.Err == "" {
 		tr.Err = err.Error()
 	}
 	return tr, sfx
+}
+
+// liveRunner decorates a command runner so each execution streams into the
+// live sink prefixed by the tool name. Evidence capture is unaffected because
+// the underlying runner still buffers output into its Result.
+type liveRunner struct {
+	inner runner.Command
+	sink  *live.Sink
+	tool  string
+}
+
+func (l *liveRunner) Run(ctx context.Context, opts runner.Options, argv ...string) runner.Result {
+	if l.sink != nil {
+		opts.Stdout = l.sink.LineWriter(l.tool)
+		opts.Stderr = l.sink.LineWriter(l.tool)
+	}
+	return l.inner.Run(ctx, opts, argv...)
 }
 
 // fillResult copies a runner result into a ToolResult and classifies its
